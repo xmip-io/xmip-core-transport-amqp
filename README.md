@@ -22,8 +22,11 @@ Location's `user` with the password the secret holds, read as each
 connection opens, never per Message on a kept one (ADR-0019, amendment
 2026-11-25); a Location that names no secret presents its `user` with an
 empty password, one that names no `user` logs in as the broker's default
-guest, and one that names a secret and no `user` is refused as the node
-starts. Until 2026-11-25 a Location naming a secret was refused as the
+guest, and one that names its own secret and no `user` is refused as the
+node starts. A Location presenting a Party's `password` identity (ADR-0019
+clause 3, amendment 2026-12-04: `Configured::FRAMES` = `Login`, which
+`authenticate/password` presents) logs in as the user that
+identity names, with its own secret. Until 2026-11-25 a Location naming a secret was refused as the
 node started, and every Location logged in as guest. The far end `Session`
 admits only the login it is given, closing with 403 `ACCESS_REFUSED`.
 

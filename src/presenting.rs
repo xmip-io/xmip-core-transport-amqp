@@ -1,24 +1,26 @@
 //! Who an AMQP or a `RabbitMQ` Location logs in as, and the secret whose
-//! password its PLAIN login presents (ADR-0019, amendment 2026-11-25): kept
-//! once, here, for both technologies, and read as each connects.
+//! password its PLAIN login presents (ADR-0019, amendments 2026-11-25 and
+//! 2026-12-03): kept once, here, for both technologies, and read as each
+//! connects.
 //!
 //! A Location's `user` is presented with the password of the secret it
-//! names, read at each connection, never per Message on a kept one, so a
-//! secret set or replaced reaches the next connection without a restart
-//! (`transport::secured`). A Location that names no secret presents the
-//! user it names with an empty password, as IMAP's does; one that names no
-//! user logs in as the broker's default guest, as it always did, and one
-//! that names a secret and no user is refused as the node starts, since the
-//! secret would go out as guest's password.
+//! names, or a Party's `password` identity its own user with its own secret
+//! (ADR-0019 clause 3), read at each connection, never per Message on a kept
+//! one, so a secret set or replaced reaches the next connection without a
+//! restart (`transport::presenting`). A Location that names no secret
+//! presents the user it names with an empty password, as IMAP's does; one
+//! that names no user logs in as the broker's default guest, as it always
+//! did, and one that names its own secret and no user is refused as the
+//! node starts, since the secret would go out as guest's password.
 //!
 //! [`USER`] and [`VIRTUAL_HOST`] are the declaration, built with the
 //! `declaration` feature alone; `Presenting` is code, behind the default
 //! feature.
 
 #[cfg(feature = "default")]
-use transport::error::Result;
+use transport::Login;
 #[cfg(feature = "default")]
-use transport::{Login, Secured, secured};
+use transport::error::Result;
 #[cfg(feature = "default")]
 use xcore::settings::Read;
 use xcore::settings::{Applies, Kind, Presence, Setting};
@@ -47,7 +49,8 @@ pub struct Presenting {
     credentials: Credentials,
     /// Whether the user was named, so a secret has one to go with.
     named: bool,
-    secret: Option<Secured>,
+    /// The identity presented, its own secret or a Party's.
+    identity: Option<transport::Presenting>,
 }
 
 #[cfg(feature = "default")]
@@ -58,7 +61,7 @@ impl Default for Presenting {
         Self {
             credentials: Credentials::default(),
             named: false,
-            secret: None,
+            identity: None,
         }
     }
 }
@@ -89,16 +92,18 @@ impl Presenting {
         presenting
     }
 
-    /// The password of `secret` presented for the user, read at each
-    /// connection.
+    /// The password `identity` presents, for the user a Party's identity
+    /// names, else the user named, read at each connection.
     ///
     /// # Errors
-    /// Where no user was named: the secret would go out as guest's.
-    pub fn secured_by(mut self, secret: Secured) -> Result<Self> {
+    /// Where it is the Location's own secret and no user was named: the
+    /// secret would go out as guest's.
+    pub fn presenting(mut self, identity: transport::Presenting) -> Result<Self> {
         if !self.named {
-            return Err(secured::without_user(&secret, USER.name));
+            let as_what = "the password of the user";
+            transport::presenting::holder_of(&identity, "", as_what, USER.name)?;
         }
-        self.secret = Some(secret);
+        self.identity = Some(identity);
         Ok(self)
     }
 
@@ -115,7 +120,12 @@ impl Presenting {
     /// Where the secret is not set, is no password, or could not be read.
     pub fn presented(&self, technology: &str) -> Result<Credentials> {
         Ok(Credentials {
-            login: secured::logged_in(&self.credentials.login, self.secret.as_ref(), technology)?,
+            login: transport::presenting::logged_in(
+                &self.credentials.login,
+                self.identity.as_ref(),
+                &transport::Channel::clear(),
+                technology,
+            )?,
             virtual_host: self.credentials.virtual_host.clone(),
         })
     }

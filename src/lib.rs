@@ -302,10 +302,14 @@ impl Configured for AmqpTransport {
         })
     }
 
-    /// The password the Location's secret holds, beside its `user`, read
-    /// at each connection; a secret named without a user is refused.
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        self.presenting = self.presenting.secured_by(secret)?;
+    /// The PLAIN login presents a user and its password.
+    const FRAMES: &'static [transport::Frame] = &[transport::Frame::Login];
+
+    /// The password the identity presents, beside the user a Party's
+    /// identity names, else its `user`, read at each connection; the
+    /// Location's own secret named without a user is refused.
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        self.presenting = self.presenting.presenting(presenting)?;
         Ok(self)
     }
 }
@@ -716,7 +720,7 @@ mod tests {
         ];
         AmqpTransport::open(&format!("amqp://{address}"), Applies::Send, &given)
             .expect("built")
-            .secured_by(kept.secured("partner-x.amqp"))
+            .presenting(kept.presenting("partner-x.amqp"))
             .expect("a user is named")
     }
 
@@ -755,11 +759,42 @@ mod tests {
         sender.join().expect("thread").expect("sent");
     }
 
+    /// A Party's `password` identity logs in as the user it names, with its
+    /// own secret, where the Location names no user; its secret is never
+    /// said of it.
+    #[test]
+    fn a_partys_identity_logs_in_as_its_user_and_never_says_its_secret() {
+        use transport::secured::Kept;
+        let kept = std::sync::Arc::new(Kept::default());
+        let drawn = Kept::drawn();
+        kept.set("party-x.amqp", xcore::SecretKind::Password, &drawn);
+        let far_end = node().logging_in(Login::new("party-x-user", &drawn));
+        let (listener, address) = far_end.bind().expect("binding");
+        let party = kept.party(
+            "party-x",
+            &[(transport::Frame::Login, "party-x-user", "party-x.amqp")],
+        );
+        assert!(!format!("{party:?}").contains(&drawn), "never its secret");
+        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        let given = [text("exchange", "orders"), text("timeout", "2s")];
+        let near = AmqpTransport::open(&format!("amqp://{address}"), Applies::Send, &given)
+            .expect("built")
+            .presenting(party)
+            .expect("the Party names its user");
+        let sending = near.clone();
+        let sender = std::thread::spawn(move || sending.send("order.placed", b"party"));
+        let mut session = far_end.accept_one(&listener).expect("admitted");
+        assert_eq!(session.user(), "party-x-user");
+        let published = session.next_publish().expect("published").expect("one");
+        assert_eq!(published.body, b"party");
+        sender.join().expect("thread").expect("sent");
+    }
+
     #[test]
     fn a_secret_named_without_a_user_is_refused_as_the_node_starts() {
         let kept = std::sync::Arc::new(transport::secured::Kept::default());
         let built = AmqpTransport::open("broker:5672", Applies::Send, &[]).expect("built");
-        let Err(refused) = built.secured_by(kept.secured("partner-x.amqp")) else {
+        let Err(refused) = built.presenting(kept.presenting("partner-x.amqp")) else {
             panic!("no user is named");
         };
         assert!(!refused.retryable);
