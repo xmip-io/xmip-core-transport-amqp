@@ -3,7 +3,7 @@ name = "xmip-core-transport-amqp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-amqp"
+repository = "https://github.com/xmip-io/xmip-core-transport-amqp"
 description = "AMQP 0-9-1 transport: one publish or delivery is one Stream, the exchange and routing key beside it; a Location consumes a queue or publishes through a broker, or accepts clients directly. A xmip-core-transport technology."
 publish.workspace = true
 

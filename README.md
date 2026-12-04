@@ -1,14 +1,14 @@
 # xmip-core-transport-amqp
 
-AMQP 0-9-1 transport: one publish or delivery is one Stream, the exchange and routing key beside it; a Location consumes a queue or publishes through a broker, or accepts clients directly. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+AMQP 0-9-1 transport: one publish or delivery is one Stream, the exchange and routing key beside it; a Location consumes a queue or publishes through a broker, or accepts clients directly. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 This is the one AMQP 0-9-1 in the estate: `wire` (the frame, and AMQP's own
 value encodings — short string, long string, field table — as the `Amqp` and
 `AmqpWrite` traits over
-[xmip-core-library-codec](https://github.com/IlleNilsson/xmip-core-library-codec)'s
+[xmip-core-library-codec](https://github.com/xmip-io/xmip-core-library-codec)'s
 byte cursor and writer), `method`, `content` (the header and body frames), `client` and
 `session` (the far end a test or the System Tests stand up in place of a
-broker). [xmip-core-transport-rabbitmq](https://github.com/IlleNilsson/xmip-core-transport-rabbitmq)
+broker). [xmip-core-transport-rabbitmq](https://github.com/xmip-io/xmip-core-transport-rabbitmq)
 speaks through them rather than carrying its own.
 
 A Send Location publishes on a connection kept per broker
@@ -34,7 +34,7 @@ A Receive Location declares and consumes its queue once, on its first receive, a
 
 A delivery is acknowledged after the runtime's whole receive cycle, never on its own (the consumer does not use `no-ack`): `acknowledging` writes `basic.ack` on the consumer that received it when the cycle accepted it, `basic.reject` without requeue when it refused it, so the broker drops it or dead-letters it where the queue names a dead-letter exchange and never delivers it again, and `basic.reject` with requeue when the cycle failed, so the broker delivers it again. A delivery tag names a delivery on one channel only, so where the broker closed that consumer meanwhile no other is opened: the broker requeued every delivery that consumer had not answered, and delivers it again. The answer is one frame written on the kept connection, nothing waited for. `Session` reports a reject as `Event::Rejected`. The `rabbitmq` technology acknowledges with the same function. Until 2026-10-02 a delivery was acknowledged as it was received.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls. Until 2026-09-28 this technology stripped its scheme by hand.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls. Until 2026-09-28 this technology stripped its scheme by hand.
 
 A Send Location publishes through the exchange and under the routing key its `exchange` and `routing_key` settings name, on the broker its address names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as those two. A target naming another still wins — `order.cancelled`, or `amqp://host:5672/orders/order.cancelled` (ADR-0064, amendment 2026-11-10).
 
@@ -56,7 +56,7 @@ a channel in confirm mode, and nacks the first few where told to
 
 On them rides the event capability (ADR-0065 clause 3):
 `event_wire::EventWire` implements
-[xmip-core-event](https://github.com/IlleNilsson/xmip-core-event)'s `Wire`,
+[xmip-core-event](https://github.com/xmip-io/xmip-core-event)'s `Wire`,
 and the AMQP protocol binding's rules are here, `event_wire::AmqpEventRules`
 (ADR-0065, amendment 2026-11-14): `cloudEvents_` names, matched exactly,
 and `cloudEvents:`, the prefix before 1.0.2, read too. The wire answers
@@ -90,4 +90,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
