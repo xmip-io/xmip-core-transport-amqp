@@ -9,10 +9,9 @@
 //! acknowledging each delivery after the runtime's receive cycle —
 //! `basic.ack` when accepted, `basic.reject` without requeue when refused,
 //! with requeue when the cycle failed ([`acknowledging`]); a Send Location
-//! connects and publishes to an exchange under a routing key. Either may instead
-//! accept clients directly through [`Session`], one client's worth of broker
-//! on one channel — the shape a producer that publishes straight to Xmip
-//! needs, and no more.
+//! connects and publishes to an exchange under a routing key. [`Session`]
+//! is one client's worth of broker on one channel, the far end a test
+//! stands up (ADR-0051); no Location accepts clients through it.
 //!
 //! What is here is the handshake with PLAIN, one channel, durable queues,
 //! publish with a content header, consume and acknowledge — the one AMQP
