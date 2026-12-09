@@ -369,7 +369,7 @@ impl Loopback for AmqpTransport {
 mod tests {
     use super::*;
     use transport::payload::{edge_payloads, sized_payloads};
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, given};
 
     fn node() -> AmqpTransport {
         AmqpTransport::new("127.0.0.1:0", "orders", "order.placed", "orders.in")
@@ -378,16 +378,15 @@ mod tests {
 
     #[test]
     fn amqp_declares_its_settings_and_reads_through_them() {
-        assert_eq!(AmqpTransport::SETTINGS.problems(), Vec::<String>::new());
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        AmqpTransport::SETTINGS.assert_sound();
         let sent = AmqpTransport::open(
             "broker:5672",
             Applies::Send,
             &[
-                text("exchange", "orders"),
-                text("routing_key", "order.placed"),
-                text("virtual_host", "trade"),
-                text("timeout", "2s"),
+                given("exchange", "orders"),
+                given("routing_key", "order.placed"),
+                given("virtual_host", "trade"),
+                given("timeout", "2s"),
             ],
         )
         .expect("built");
@@ -396,7 +395,7 @@ mod tests {
         assert_eq!(sent.routing_key, "order.placed");
         assert_eq!(sent.presenting.expected().virtual_host, "trade");
         assert_eq!(sent.timeout, Some(Duration::from_secs(2)));
-        let given = [text("queue", "in"), text("user", "orders")];
+        let given = [given("queue", "in"), given("user", "orders")];
         let received = AmqpTransport::open("broker:5672", Applies::Receive, &given).expect("built");
         assert_eq!(received.queue, "in");
         let expected = received.presenting.expected();
@@ -454,11 +453,10 @@ mod tests {
         let (listener, address) = far_end.bind().expect("binding");
         let location = format!("amqp://{address}");
         let sender = std::thread::spawn(move || {
-            let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
             let given = [
-                text("exchange", "orders"),
-                text("routing_key", "order.placed"),
-                text("timeout", "2s"),
+                given("exchange", "orders"),
+                given("routing_key", "order.placed"),
+                given("timeout", "2s"),
             ];
             let near = AmqpTransport::open(&location, Applies::Send, &given)?;
             near.send(AmqpTransport::own_target(&location), b"own")?;
@@ -711,11 +709,10 @@ mod tests {
     /// A Send Location of the broker at `address` logging in as `orders`,
     /// its password the secret `partner-x.amqp` that `kept` holds.
     fn secured(address: &str, kept: &std::sync::Arc<transport::secured::Kept>) -> AmqpTransport {
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let given = [
-            text("exchange", "orders"),
-            text("user", "orders"),
-            text("timeout", "2s"),
+            given("exchange", "orders"),
+            given("user", "orders"),
+            given("timeout", "2s"),
         ];
         AmqpTransport::open(&format!("amqp://{address}"), Applies::Send, &given)
             .expect("built")
@@ -774,8 +771,7 @@ mod tests {
             &[(transport::Frame::Login, "party-x-user", "party-x.amqp")],
         );
         assert!(!format!("{party:?}").contains(&drawn), "never its secret");
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
-        let given = [text("exchange", "orders"), text("timeout", "2s")];
+        let given = [given("exchange", "orders"), given("timeout", "2s")];
         let near = AmqpTransport::open(&format!("amqp://{address}"), Applies::Send, &given)
             .expect("built")
             .presenting(party)
