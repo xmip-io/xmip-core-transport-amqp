@@ -30,6 +30,8 @@ use xcore::latency::{Rounds, spin};
 use xcore::processor_time::ProcessorTime;
 use xmip_core_transport_amqp::AmqpTransport;
 
+// A test's own, so a helper's expect is read as a test's.
+#[cfg(test)]
 #[path = "../event_wire/fixture.rs"]
 mod fixture;
 

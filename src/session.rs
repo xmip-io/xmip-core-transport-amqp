@@ -22,10 +22,10 @@ use std::net::{SocketAddr, TcpStream};
 use transport::error::{Result, classify, protocol_error};
 
 use crate::confirm::{self, CONFIRM_SELECT};
-use crate::content::{self, Properties};
+use crate::content::{self, DeliveryMode, Properties};
 use crate::method::{
     self, BASIC_ACK, BASIC_CONSUME, BASIC_PUBLISH, BASIC_REJECT, CHANNEL_CLOSE, CHANNEL_CLOSE_OK,
-    CHANNEL_OPEN, CONNECTION_CLOSE, CONNECTION_CLOSE_OK, Method, QUEUE_DECLARE,
+    CHANNEL_OPEN, CONNECTION_CLOSE, CONNECTION_CLOSE_OK, Method, QUEUE_DECLARE, Requeue,
 };
 use crate::wire::{Frame, Kind, MAX_FRAME, read_frame};
 
@@ -65,7 +65,7 @@ pub enum Event {
     /// The client acknowledged this delivery tag.
     Acked(u64),
     /// The client rejected this delivery tag, and asked it requeued or not.
-    Rejected { delivery_tag: u64, requeue: bool },
+    Rejected { delivery_tag: u64, requeue: Requeue },
 }
 
 /// What the session holds: messages per queue, not yet delivered.
@@ -258,13 +258,13 @@ impl Session {
     /// In confirm mode, answer the publish just read: `basic.nack` while
     /// nacking, and whether it was taken; outside it, taken.
     fn confirmed(&mut self, channel: u16) -> Result<bool> {
-        let Some(numbered) = self.confirming.as_mut() else {
+        let Some(numbered) = self.confirming else {
             return Ok(true);
         };
-        *numbered += 1;
-        let number = *numbered;
-        if self.nacking > 0 {
-            self.nacking -= 1;
+        let number = confirm::next(numbered)?;
+        self.confirming = Some(number);
+        if let Some(left) = self.nacking.checked_sub(1) {
+            self.nacking = left;
             self.say(channel, &confirm::basic_nack(number))?;
             return Ok(false);
         }
@@ -292,10 +292,11 @@ impl Session {
                 .push(body.to_vec());
             return Ok(());
         };
-        self.delivery_tag += 1;
+        self.delivery_tag = confirm::next(self.delivery_tag)?;
         let deliver = method::basic_deliver(&tag, self.delivery_tag, "", queue)?;
         self.say(channel, &deliver)?;
-        for frame in content::frames(channel, &Properties::octets(true), body, MAX_FRAME)? {
+        let properties = Properties::octets(DeliveryMode::Persistent);
+        for frame in content::frames(channel, &properties, body, MAX_FRAME)? {
             self.write(&frame.encode()?)?;
         }
         Ok(())

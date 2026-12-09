@@ -43,7 +43,7 @@ use xcore::Failure;
 use xcore::PartyId;
 
 use crate::client::{Client, Credentials};
-use crate::content::Properties;
+use crate::content::{DeliveryMode, Properties};
 
 /// The prefix an attribute's name carries in the headers table (1.0.2).
 pub const PREFIX: &str = "cloudEvents_";
@@ -74,8 +74,9 @@ impl Rules for AmqpEventRules {
 pub struct Exchange {
     /// The broker, `host:port`.
     pub broker: String,
-    /// The exchange: empty for the default one, which routes by queue name.
-    pub exchange: String,
+    /// The exchange's name: empty for the default one, which routes by
+    /// queue name.
+    pub name: String,
     pub routing_key: String,
     pub credentials: Credentials,
 }
@@ -91,7 +92,7 @@ impl Exchange {
     ) -> Self {
         Self {
             broker: broker.into(),
-            exchange: exchange.into(),
+            name: exchange.into(),
             routing_key: routing_key.into(),
             credentials: Credentials::default(),
         }
@@ -161,12 +162,7 @@ impl Wire for EventWire {
                 &party,
                 || Client::connect(&to.broker, &to.credentials, self.timeout),
                 |client| {
-                    client.publish_confirmed(
-                        &to.exchange,
-                        &to.routing_key,
-                        &properties,
-                        &carried.body,
-                    )
+                    client.publish_confirmed(&to.name, &to.routing_key, &properties, &carried.body)
                 },
             )
             .map_err(Failure::from)
@@ -180,7 +176,7 @@ pub fn properties(carried: &Carried) -> Properties {
     Properties {
         content_type: carried.content_type.clone(),
         headers: carried.headers.clone(),
-        persistent: true,
+        delivery_mode: DeliveryMode::Persistent,
         message_id: None,
         user_id: None,
     }
@@ -210,7 +206,7 @@ mod tests {
             body: b"{}".to_vec(),
         };
         let properties = properties(&carried);
-        assert!(properties.persistent);
+        assert_eq!(properties.delivery_mode, DeliveryMode::Persistent);
         assert_eq!(super::carried(properties, b"{}".to_vec()), carried);
     }
 

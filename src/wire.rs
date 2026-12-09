@@ -94,7 +94,8 @@ impl Frame {
     /// # Errors
     /// A payload longer than its long length holds.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(self.payload.len() + 8);
+        // A capacity is a hint: at its ceiling the vector grows as it must.
+        let mut out = Vec::with_capacity(self.payload.len().saturating_add(8));
         out.byte(self.kind.octet())
             .u16_be(self.channel)
             .u32_be(prefix(self.payload.len(), "a frame's payload")?)
@@ -120,7 +121,10 @@ pub fn read_frame(reader: &mut impl BufRead) -> Result<Option<Frame>> {
     let channel = cursor.u16_be()?;
     let size = cursor.u32_be()? as usize;
     ceiling::within(size, MAX_FRAME, "Xmip reads in one frame")?;
-    let mut payload = net::read::exact(reader, size + 1, "a frame payload")?;
+    let with_end = size
+        .checked_add(1)
+        .ok_or_else(|| protocol_error(format!("a frame size past what Xmip counts, {size}")))?;
+    let mut payload = net::read::exact(reader, with_end, "a frame payload")?;
     if payload.pop() != Some(FRAME_END) {
         return Err(protocol_error("a frame that does not end in 0xCE"));
     }
@@ -137,6 +141,11 @@ pub fn read_frame(reader: &mut impl BufRead) -> Result<Option<Frame>> {
 ///
 /// # Errors
 /// Where `length` is more than `T` holds.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that the length did not fit, which the message says \
+              with the length"
+)]
 pub(crate) fn prefix<T: TryFrom<usize>>(length: usize, field: &str) -> Result<T> {
     T::try_from(length).map_err(|_| {
         protocol_error(format!(
@@ -245,7 +254,9 @@ impl AmqpWrite for Vec<u8> {
 }
 
 fn text(bytes: &[u8]) -> Result<String> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| protocol_error("a string that is not UTF-8"))
+    str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|unread| protocol_error(format!("a string that is not UTF-8: {unread}")))
 }
 
 /// A field table's common types, read as text so a diagnostic can print
@@ -275,6 +286,8 @@ pub fn table(bytes: &[u8]) -> Result<Vec<(String, String)>> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -289,24 +302,25 @@ mod tests {
             .expect("read")
             .expect("one");
         assert_eq!(back, frame);
-        assert!(read_frame(&mut &b""[..]).expect("closed").is_none());
+        assert_matches!(read_frame(&mut &b""[..]).expect("closed"), None);
         assert_eq!(Kind::of(8), Some(Kind::Heartbeat));
         assert_eq!(Kind::Body.octet(), 3);
     }
 
     #[test]
     fn what_is_not_amqp_is_refused() {
-        assert!(
-            read_frame(&mut &b"AMQP\x00\x00\x09\x01"[..]).is_err(),
+        assert_matches!(
+            read_frame(&mut &b"AMQP\x00\x00\x09\x01"[..]),
+            Err(_),
             "type"
         );
         let mut bad_end = Frame::new(Kind::Body, 1, vec![7]).encode().expect("framed");
         *bad_end.last_mut().expect("last") = 0;
-        assert!(read_frame(&mut bad_end.as_slice()).is_err(), "frame end");
+        assert_matches!(read_frame(&mut bad_end.as_slice()), Err(_), "frame end");
         let huge = [3u8, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF];
-        assert!(read_frame(&mut &huge[..]).is_err(), "over the limit");
+        assert_matches!(read_frame(&mut &huge[..]), Err(_), "over the limit");
         let short = [1u8, 0, 1, 0, 0, 0, 4, 0];
-        assert!(read_frame(&mut &short[..]).is_err(), "ends mid-payload");
+        assert_matches!(read_frame(&mut &short[..]), Err(_), "ends mid-payload");
     }
 
     /// Every primitive and every one of AMQP's own shapes, written.

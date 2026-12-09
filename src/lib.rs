@@ -1,4 +1,12 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "a Party's bytes are read checked; a test indexes what it built"
+    )
+)]
 
 //! Streams that arrive as AMQP messages. One basic.publish or basic.deliver
 //! is one Stream, the exchange and routing key kept beside it.
@@ -67,7 +75,7 @@ pub use acknowledging::acknowledging;
 #[cfg(feature = "default")]
 pub use client::{Client, Credentials, Delivery};
 #[cfg(feature = "default")]
-use content::Properties;
+use content::{DeliveryMode, Properties};
 #[cfg(feature = "default")]
 use context::property::AMQP_USER_ID;
 #[cfg(feature = "default")]
@@ -187,7 +195,10 @@ impl AmqpTransport {
         let Some(named) = Target::under(Self::SCHEMES, target) else {
             return (&self.broker, &self.exchange, target);
         };
-        let (exchange, key) = named.path().split_once('/').unwrap_or(("", named.path()));
+        let (exchange, key) = named
+            .path()
+            .split_once('/')
+            .unwrap_or_else(|| ("", named.path()));
         let key = destination::named(key).unwrap_or(&self.routing_key);
         (named.authority(), exchange, key)
     }
@@ -232,10 +243,9 @@ impl Transport for AmqpTransport {
             .map(|delivery| {
                 let origin = format!(
                     "amqp://{}/{}/{}?delivery-tag={}",
-                    self.broker, delivery.exchange, delivery.routing_key, delivery.delivery_tag
+                    self.broker, delivery.exchange, delivery.routing_key, delivery.tag
                 );
-                let acknowledgement =
-                    acknowledging(&self.consumers, &self.broker, delivery.delivery_tag);
+                let acknowledgement = acknowledging(&self.consumers, &self.broker, delivery.tag);
                 let user = delivery
                     .properties
                     .user_id
@@ -269,7 +279,7 @@ impl AmqpTransport {
     /// `key` as its message-id where there is one.
     fn publish(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
         let (broker, exchange, routing_key) = self.resolve(target);
-        let properties = Properties::octets(false).keyed(key);
+        let properties = Properties::octets(DeliveryMode::Transient).keyed(key);
         self.publishers.exchange(
             broker,
             || self.connect_to(broker),
@@ -372,7 +382,10 @@ impl Loopback for AmqpTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
+    use method::Requeue;
     use transport::payload::{edge_payloads, sized_payloads};
     use xcore::settings::{Applies, Given};
 
@@ -449,7 +462,7 @@ mod tests {
         let second = session.next_publish().expect("second").expect("one");
         assert_eq!(second.body, long, "many frames, one body");
         assert_eq!(second.queue(), "other/key.two");
-        assert!(session.next_publish().expect("closed").is_none());
+        assert_matches!(session.next_publish().expect("closed"), None);
         sender.join().expect("thread").expect("sending");
     }
 
@@ -548,17 +561,17 @@ mod tests {
             session.next_event().expect("refused"),
             Some(Event::Rejected {
                 delivery_tag: 2,
-                requeue: false
+                requeue: Requeue::Never
             })
         );
         assert_eq!(
             session.next_event().expect("failed"),
             Some(Event::Rejected {
                 delivery_tag: 3,
-                requeue: true
+                requeue: Requeue::Again
             })
         );
-        assert!(session.next_event().expect("close").is_none());
+        assert_matches!(session.next_event().expect("close"), None);
         let (one, origin) = receiver.join().expect("thread").expect("receiving");
         assert_eq!(one.bytes, b"one");
         assert!(
@@ -633,7 +646,7 @@ mod tests {
             let mut client = near.connect()?;
             let tag = client.consume("prices")?;
             let first = client.next_delivery()?.expect("first");
-            client.ack(first.delivery_tag)?;
+            client.ack(first.tag)?;
             let second = client.next_delivery()?;
             Ok::<_, transport::TransportError>((tag, first, second))
         });
@@ -652,8 +665,8 @@ mod tests {
             (first.exchange.as_str(), first.routing_key.as_str()),
             ("", "prices")
         );
-        assert_eq!(first.delivery_tag, 1);
-        assert!(second.is_none(), "the broker closed");
+        assert_eq!(first.tag, 1);
+        assert_matches!(second, None, "the broker closed");
     }
 
     #[test]
@@ -705,7 +718,7 @@ mod tests {
                 .and_then(|_start| wire::read_frame(&mut reader))
                 .and_then(|close| {
                     let close = close.ok_or_else(|| protocol_error("closed unanswered"))?;
-                    method::close_of(&method::Method::of(close)?)
+                    method::close_of(&Method::of(close)?)
                 })
         });
         let (code, _) = answer.expect("the connection.close");
@@ -755,8 +768,7 @@ mod tests {
         assert!(!wrong.retryable, "{wrong}");
 
         kept.set("partner-x.amqp", Password, &drawn);
-        let sending = near.clone();
-        let sender = std::thread::spawn(move || sending.send("order.placed", b"right"));
+        let sender = std::thread::spawn(move || near.send("order.placed", b"right"));
         let mut session = far_end.accept_one(&listener).expect("admitted");
         assert_eq!(session.user(), "orders");
         let published = session.next_publish().expect("published").expect("one");
@@ -786,8 +798,7 @@ mod tests {
             .expect("built")
             .presenting(party)
             .expect("the Party names its user");
-        let sending = near.clone();
-        let sender = std::thread::spawn(move || sending.send("order.placed", b"party"));
+        let sender = std::thread::spawn(move || near.send("order.placed", b"party"));
         let mut session = far_end.accept_one(&listener).expect("admitted");
         assert_eq!(session.user(), "party-x-user");
         let published = session.next_publish().expect("published").expect("one");
@@ -840,8 +851,8 @@ mod tests {
         assert_eq!(arrived.bytes, b"published");
         assert!(arrived.origin_uri.starts_with("amqp://127.0.0.1:"));
         assert!(arrived.origin_uri.ends_with("/probe/probe"));
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(b"anything"), None);
     }
 
     #[test]

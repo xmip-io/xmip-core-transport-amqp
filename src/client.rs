@@ -16,11 +16,11 @@ use transport::socket;
 
 pub use self::login::Credentials;
 use crate::confirm::{self, CONFIRM_SELECT_OK, Confirmed};
-use crate::content::{self, Properties};
+use crate::content::{self, DeliveryMode, Properties};
 use crate::method::{
     self, BASIC_CONSUME_OK, BASIC_DELIVER, CHANNEL_CLOSE, CHANNEL_CLOSE_OK, CHANNEL_OPEN_OK,
     CONNECTION_CLOSE, CONNECTION_CLOSE_OK, CONNECTION_OPEN_OK, CONNECTION_START, CONNECTION_TUNE,
-    CONNECTION_TUNE_OK, Id, Method, QUEUE_DECLARE_OK,
+    CONNECTION_TUNE_OK, Id, Method, QUEUE_DECLARE_OK, Requeue,
 };
 use crate::wire::{Frame, Kind, MAX_FRAME, PROTOCOL_HEADER, TUNED_FRAME_MAX, read_frame};
 
@@ -30,7 +30,7 @@ use crate::wire::{Frame, Kind, MAX_FRAME, PROTOCOL_HEADER, TUNED_FRAME_MAX, read
 pub struct Delivery {
     pub exchange: String,
     pub routing_key: String,
-    pub delivery_tag: u64,
+    pub tag: u64,
     pub properties: Properties,
     pub body: Vec<u8>,
 }
@@ -107,8 +107,8 @@ impl Client {
     }
 
     /// Publish `body` to `exchange` under `routing_key`, with its content
-    /// header — persistent or not — and the body split at the negotiated
-    /// frame size.
+    /// header in `delivery_mode` and the body split at the negotiated frame
+    /// size.
     ///
     /// # Errors
     /// Where the broker went away, or a name is longer than its prefix
@@ -118,9 +118,10 @@ impl Client {
         exchange: &str,
         routing_key: &str,
         body: &[u8],
-        persistent: bool,
+        delivery_mode: DeliveryMode,
     ) -> Result<()> {
-        self.publish_with(exchange, routing_key, &Properties::octets(persistent), body)
+        let properties = Properties::octets(delivery_mode);
+        self.publish_with(exchange, routing_key, &properties, body)
     }
 
     /// Publish `body` to `exchange` under `routing_key` with `properties`
@@ -136,6 +137,8 @@ impl Client {
         properties: &Properties,
         body: &[u8],
     ) -> Result<()> {
+        // Numbered before it goes, so a channel past its count sends nothing.
+        let numbered = self.confirming.map(confirm::next).transpose()?;
         // One write for the method, its header and its body: three would
         // each wait on the one before under Nagle's algorithm.
         let mut frames = method::basic_publish(exchange, routing_key)?
@@ -145,9 +148,7 @@ impl Client {
             frames.extend(frame.encode()?);
         }
         self.write(&frames)?;
-        if let Some(numbered) = self.confirming.as_mut() {
-            *numbered += 1;
-        }
+        self.confirming = numbered;
         Ok(())
     }
 
@@ -277,11 +278,11 @@ impl Client {
     }
 
     /// basic.reject the delivery under `delivery_tag`, back onto its queue
-    /// for redelivery where `requeue` is set.
+    /// for redelivery where `requeue` says [`Requeue::Again`].
     ///
     /// # Errors
     /// Where the broker went away.
-    pub fn reject(&mut self, delivery_tag: u64, requeue: bool) -> Result<()> {
+    pub fn reject(&mut self, delivery_tag: u64, requeue: Requeue) -> Result<()> {
         self.say(1, &method::basic_reject(delivery_tag, requeue))
     }
 
@@ -308,7 +309,7 @@ impl Client {
         Ok(Delivery {
             exchange,
             routing_key,
-            delivery_tag,
+            tag: delivery_tag,
             properties,
             body,
         })

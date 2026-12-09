@@ -24,32 +24,32 @@ use xmip_core_transport_amqp::event_wire::{EventWire, Exchange};
 use xmip_core_transport_amqp::{Credentials, Publish, Session};
 
 /// The subscriber, a remote Party.
-pub const PARTY: PartyId = PartyId::new(22);
+pub(crate) const PARTY: PartyId = PartyId::new(22);
 
 /// A hub whose policy allows the Party these tests subscribe as: being in
 /// this process admits nobody (ADR-0065, amendment 2026-09-26).
-pub fn allowing() -> Hub {
+pub(crate) fn allowing() -> Hub {
     Hub::new(vec![Arc::new(PartyPolicy::new().allow(PARTY))])
 }
 
-pub const TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What the Party is configured to be presented as, and what the far end
 /// admits.
-pub fn login() -> Credentials {
+pub(crate) fn login() -> Credentials {
     Credentials::new("xmip-events", "presented-for-party-22").on("/events")
 }
 
 /// A temporary audit directory of its own, not made yet and never the
 /// estate's, in a folder removed when the test ends, once audit's keeper
 /// kept what was handed to it.
-pub fn audit_at(name: &str) -> (Folder, PathBuf) {
+pub(crate) fn audit_at(name: &str) -> (Folder, PathBuf) {
     let folder = Folder::new(&format!("amqp-{name}"));
     let at = folder.join("audit");
     (folder, at)
 }
 
-pub fn subscribed(hub: &Hub, at: &Path) -> EventSubscription {
+pub(crate) fn subscribed(hub: &Hub, at: &Path) -> EventSubscription {
     let audit = ProgramAudit::new("xmip-core-transport-amqp tests", Some(FileSink::new(at)));
     hub.subscribe(
         fixture::subscriber(&fixture::party(PARTY), audit),
@@ -59,7 +59,7 @@ pub fn subscribed(hub: &Hub, at: &Path) -> EventSubscription {
     .expect("allowed")
 }
 
-pub fn published() -> Event {
+pub(crate) fn published() -> Event {
     Event::completed(
         Stage::Send,
         Outcome::Failure,
@@ -77,7 +77,7 @@ pub fn published() -> Event {
 /// The far end: one session after another, admitting only the Party's
 /// login, the first `nacking` confirmed publishes refused, each publish
 /// kept handed over with the moment it arrived and who published it.
-pub fn far_end(nacking: u32) -> (String, Receiver<(Instant, String, Publish)>) {
+pub(crate) fn far_end(nacking: u32) -> (String, Receiver<(Instant, String, Publish)>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let address = listener.local_addr().expect("address").to_string();
     let (tell, told) = mpsc::channel();
@@ -102,7 +102,7 @@ pub fn far_end(nacking: u32) -> (String, Receiver<(Instant, String, Publish)>) {
     (address, told)
 }
 
-pub fn wire(address: &str) -> EventWire {
+pub(crate) fn wire(address: &str) -> EventWire {
     let exchange = Exchange::new(address, "xmip.events", "billing").presenting(login());
     EventWire::new()
         .to(PARTY, exchange)

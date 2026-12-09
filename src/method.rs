@@ -21,8 +21,8 @@ use codec::writer::ByteWriter;
 use transport::error::{Result, protocol_error};
 
 pub use self::basic::{
-    basic_ack, basic_consume, basic_consume_ok, basic_deliver, basic_publish, basic_reject,
-    consume_of, deliver_of, delivery_tag_of, publish_of, reject_of, tag_of,
+    Requeue, basic_ack, basic_consume, basic_consume_ok, basic_deliver, basic_publish,
+    basic_reject, consume_of, deliver_of, delivery_tag_of, publish_of, reject_of, tag_of,
 };
 use crate::wire::{Amqp, AmqpWrite, Frame, Kind};
 
@@ -79,7 +79,8 @@ impl Method {
     /// As a method frame on `channel`.
     #[must_use]
     pub fn frame(&self, channel: u16) -> Frame {
-        let mut payload = Vec::with_capacity(self.arguments.len() + 4);
+        // A capacity is a hint: at its ceiling the vector grows as it must.
+        let mut payload = Vec::with_capacity(self.arguments.len().saturating_add(4));
         payload
             .u16_be(self.id.0)
             .u16_be(self.id.1)
@@ -292,6 +293,8 @@ pub fn declare_ok_of(method: &Method) -> Result<(String, u32)> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::wire::read_frame;
 
@@ -382,19 +385,19 @@ mod tests {
             (9, String::new(), "orders".to_string())
         );
         assert_eq!(delivery_tag_of(&back(Ok(basic_ack(9)))).expect("ack"), 9);
-        let reject = back(Ok(basic_reject(9, true)));
+        let reject = back(Ok(basic_reject(9, Requeue::Again)));
         assert!(reject.is(BASIC_REJECT));
-        assert_eq!(reject_of(&reject).expect("reject"), (9, true));
+        assert_eq!(reject_of(&reject).expect("reject"), (9, Requeue::Again));
         assert_eq!(
-            reject_of(&basic_reject(4, false)).expect("reject"),
-            (4, false)
+            reject_of(&basic_reject(4, Requeue::Never)).expect("reject"),
+            (4, Requeue::Never)
         );
         let body = Frame::new(Kind::Body, 1, vec![1]);
-        assert!(Method::of(body).is_err(), "not a method");
+        assert_matches!(Method::of(body), Err(_), "not a method");
         let short = Frame::new(Kind::Method, 1, vec![0]);
         let error = Method::of(short).expect_err("too short to name one");
         assert!(error.message.contains("runs past"), "{}", error.message);
-        assert!(deliver_of(&basic_ack(9)).is_err(), "ends early");
+        assert_matches!(deliver_of(&basic_ack(9)), Err(_), "ends early");
     }
 
     #[test]
@@ -403,7 +406,7 @@ mod tests {
         let error = queue_declare(&long).expect_err("a queue name of 256 bytes");
         assert!(error.message.contains("a short string of 256"), "{error}");
         assert!(!error.retryable);
-        assert!(basic_publish("", &long).is_err(), "a routing key");
-        assert!(queue_declare(&"q".repeat(255)).is_ok(), "255 bytes fit");
+        assert_matches!(basic_publish("", &long), Err(_), "a routing key");
+        assert_matches!(queue_declare(&"q".repeat(255)), Ok(_), "255 bytes fit");
     }
 }

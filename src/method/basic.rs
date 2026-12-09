@@ -11,6 +11,10 @@ use super::{
 };
 use crate::wire::{Amqp, AmqpWrite};
 
+/// An ack's or a reject's arguments: the delivery tag (8) and one octet of
+/// bits.
+const ACK_OR_REJECT: usize = 9;
+
 /// basic.consume `queue` as `tag`, acknowledged by the consumer.
 ///
 /// # Errors
@@ -59,7 +63,10 @@ pub fn tag_of(method: &Method) -> Result<String> {
 /// # Errors
 /// An exchange or routing key longer than a short string holds.
 pub fn basic_publish(exchange: &str, routing_key: &str) -> Result<Method> {
-    let mut out = Vec::new();
+    // The ticket (2), two length octets and the bits: 5 bytes besides the
+    // names. A capacity is a hint: at its ceiling the vector grows as it must.
+    let names = exchange.len().saturating_add(routing_key.len());
+    let mut out = Vec::with_capacity(names.saturating_add(5));
     out.u16_be(0)
         .short_string(exchange)?
         .short_string(routing_key)?
@@ -88,7 +95,13 @@ pub fn basic_deliver(
     exchange: &str,
     routing_key: &str,
 ) -> Result<Method> {
-    let mut out = Vec::new();
+    // Three length octets, the delivery tag (8) and the redelivered bit: 12
+    // bytes besides the names.
+    let names = tag
+        .len()
+        .saturating_add(exchange.len())
+        .saturating_add(routing_key.len());
+    let mut out = Vec::with_capacity(names.saturating_add(12));
     out.short_string(tag)?
         .u64_be(delivery_tag)
         .byte(0)
@@ -112,17 +125,28 @@ pub fn deliver_of(method: &Method) -> Result<(u64, String, String)> {
 /// basic.ack of `delivery_tag`, and that one only.
 #[must_use]
 pub fn basic_ack(delivery_tag: u64) -> Method {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(ACK_OR_REJECT);
     out.u64_be(delivery_tag).byte(0);
     Method::new(BASIC_ACK, out)
 }
 
+/// What a reject asks of the broker for the delivery: the requeue bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Requeue {
+    /// Back onto its queue, delivered again.
+    Again,
+    /// Never delivered again: dropped, or dead-lettered where the queue
+    /// names a dead-letter exchange.
+    Never,
+}
+
 /// basic.reject of `delivery_tag`, back onto its queue for redelivery
-/// where `requeue` is set.
+/// where `requeue` says [`Requeue::Again`].
 #[must_use]
-pub fn basic_reject(delivery_tag: u64, requeue: bool) -> Method {
-    let mut out = Vec::new();
-    out.u64_be(delivery_tag).byte(u8::from(requeue));
+pub fn basic_reject(delivery_tag: u64, requeue: Requeue) -> Method {
+    let mut out = Vec::with_capacity(ACK_OR_REJECT);
+    out.u64_be(delivery_tag)
+        .byte(u8::from(requeue == Requeue::Again));
     Method::new(BASIC_REJECT, out)
 }
 
@@ -130,10 +154,15 @@ pub fn basic_reject(delivery_tag: u64, requeue: bool) -> Method {
 ///
 /// # Errors
 /// Arguments that end early.
-pub fn reject_of(method: &Method) -> Result<(u64, bool)> {
+pub fn reject_of(method: &Method) -> Result<(u64, Requeue)> {
     let mut cursor = method.cursor();
     let delivery_tag = cursor.u64_be()?;
-    Ok((delivery_tag, cursor.byte()? & 1 == 1))
+    let requeue = if cursor.byte()? & 1 == 1 {
+        Requeue::Again
+    } else {
+        Requeue::Never
+    };
+    Ok((delivery_tag, requeue))
 }
 
 /// The delivery tag an ack names.

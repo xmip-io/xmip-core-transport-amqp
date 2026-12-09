@@ -6,6 +6,7 @@
 //! How near real time it is (the owner, 2026-09-26) is held in the
 //! module's timing program, `tests/measured`.
 
+use std::assert_matches;
 use std::time::Duration;
 
 use event::Event;
@@ -14,14 +15,18 @@ use resilience::Guard;
 use retry::Retry;
 use xcluster::delivery::forward::Forwarder;
 use xmip_core_transport_amqp::Publish;
+use xmip_core_transport_amqp::content::DeliveryMode;
 use xmip_core_transport_amqp::event_wire::{AmqpEventRules, EARLIER_PREFIX, PREFIX, carried};
 
+// A test's own, so a helper's expect is read as a test's.
+#[cfg(test)]
 #[path = "event_wire/fixture.rs"]
 mod fixture;
 
 use fixture::{TIMEOUT, allowing, audit_at, far_end, published, subscribed, wire};
 
 /// What `publish` carries, read back as the Event it was.
+#[cfg(test)]
 fn read_back(publish: Publish) -> Event {
     let wire_event = AmqpEventRules
         .read(&carried(publish.properties, publish.body))
@@ -51,7 +56,7 @@ fn the_amqp_binary_example_reads_with_either_prefix() {
         let read = AmqpEventRules.read(&carried);
 
         if prefix == "cloudevents_" {
-            assert!(read.is_err(), "{prefix}");
+            assert_matches!(read, Err(_), "{prefix}");
         } else {
             assert_eq!(read.expect("a WireEvent").id, "1234-1234-1234", "{prefix}");
         }
@@ -78,7 +83,7 @@ fn a_published_event_arrives_as_the_same_event_in_either_mode() {
             (publish.exchange.as_str(), publish.routing_key.as_str()),
             ("xmip.events", "billing")
         );
-        assert!(publish.properties.persistent);
+        assert_eq!(publish.properties.delivery_mode, DeliveryMode::Persistent);
         let names: Vec<&str> = publish
             .properties
             .headers
