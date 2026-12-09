@@ -68,8 +68,8 @@ impl Rules for AmqpEventRules {
     }
 }
 
-/// Where one Party's events are published, and the credentials presented
-/// there.
+/// Where one Party's events are published, and the login and virtual host
+/// presented there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exchange {
     /// The broker, `host:port`.
@@ -82,13 +82,17 @@ pub struct Exchange {
 
 impl Exchange {
     /// `exchange` under `routing_key` on the broker at `broker`, presenting
-    /// the default credentials.
+    /// the default login.
     #[must_use]
-    pub fn new(broker: impl Into<String>, exchange: &str, routing_key: &str) -> Self {
+    pub fn new(
+        broker: impl Into<String>,
+        exchange: impl Into<String>,
+        routing_key: impl Into<String>,
+    ) -> Self {
         Self {
             broker: broker.into(),
-            exchange: exchange.to_string(),
-            routing_key: routing_key.to_string(),
+            exchange: exchange.into(),
+            routing_key: routing_key.into(),
             credentials: Credentials::default(),
         }
     }
@@ -102,6 +106,7 @@ impl Exchange {
 }
 
 /// The AMQP wire: each Party's exchange, and the connections kept to each.
+#[derive(Debug)]
 pub struct EventWire {
     exchanges: BTreeMap<PartyId, Exchange>,
     timeout: Option<Duration>,
@@ -182,13 +187,14 @@ pub fn properties(carried: &Carried) -> Properties {
 }
 
 /// What a message with `properties` and `body` carries, for
-/// [`AmqpEventRules`] to read a `WireEvent` from.
+/// [`AmqpEventRules`] to read a `WireEvent` from. Both are taken: the
+/// content type, the headers and the body become the event's.
 #[must_use]
-pub fn carried(properties: &Properties, body: &[u8]) -> Carried {
+pub fn carried(properties: Properties, body: Vec<u8>) -> Carried {
     Carried {
-        content_type: properties.content_type.clone(),
-        headers: properties.headers.clone(),
-        body: body.to_vec(),
+        content_type: properties.content_type,
+        headers: properties.headers,
+        body,
     }
 }
 
@@ -205,7 +211,7 @@ mod tests {
         };
         let properties = properties(&carried);
         assert!(properties.persistent);
-        assert_eq!(super::carried(&properties, b"{}"), carried);
+        assert_eq!(super::carried(properties, b"{}".to_vec()), carried);
     }
 
     #[test]

@@ -20,7 +20,7 @@ use net::MAX_BODY;
 use net::ceiling;
 use transport::error::{Result, protocol_error};
 
-use crate::wire::{Amqp, AmqpWrite, Frame, Kind, read_frame, table};
+use crate::wire::{Amqp, AmqpWrite, Frame, Kind, prefix, read_frame, table};
 
 /// The class a content header names.
 const CLASS_BASIC: u16 = 60;
@@ -91,7 +91,11 @@ impl Properties {
 
     /// The property flags and the properties, as a content header writes
     /// them after the body size.
-    fn write(&self, out: &mut Vec<u8>) {
+    ///
+    /// # Errors
+    /// A content type or message-id longer than a short string holds, or
+    /// headers longer than a long counts.
+    fn write(&self, out: &mut Vec<u8>) -> Result<()> {
         let mut flags = HAS_DELIVERY_MODE;
         if self.content_type.is_some() {
             flags |= HAS_CONTENT_TYPE;
@@ -104,7 +108,7 @@ impl Properties {
         }
         out.u16_be(flags);
         if let Some(content_type) = &self.content_type {
-            out.short_string(content_type);
+            out.short_string(content_type)?;
         }
         if !self.headers.is_empty() {
             let entries: Vec<(&str, &str)> = self
@@ -112,7 +116,7 @@ impl Properties {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect();
-            out.string_table(&entries);
+            out.string_table(&entries)?;
         }
         out.byte(if self.persistent {
             PERSISTENT
@@ -120,8 +124,9 @@ impl Properties {
             TRANSIENT
         });
         if let Some(message_id) = &self.message_id {
-            out.short_string(message_id);
+            out.short_string(message_id)?;
         }
+        Ok(())
     }
 
     /// The properties a content header carries after its body size.
@@ -167,21 +172,31 @@ impl Properties {
 /// `body` as the frames that carry it on `channel`: a content header
 /// saying its size and its `properties`, then body frames that fit
 /// `frame_max` with their envelope.
-#[must_use]
-pub fn frames(channel: u16, properties: &Properties, body: &[u8], frame_max: usize) -> Vec<Frame> {
+///
+/// # Errors
+/// A body longer than its long-long size holds, or properties longer than
+/// their prefixes hold.
+pub fn frames(
+    channel: u16,
+    properties: &Properties,
+    body: &[u8],
+    frame_max: usize,
+) -> Result<Vec<Frame>> {
     let mut header = Vec::with_capacity(40);
     header
         .u16_be(CLASS_BASIC)
         .u16_be(0)
-        .u64_be(u64::try_from(body.len()).unwrap_or(u64::MAX));
-    properties.write(&mut header);
+        .u64_be(prefix(body.len(), "a body")?);
+    properties.write(&mut header)?;
     let mut frames = vec![Frame::new(Kind::Header, channel, header)];
+    // A frame's envelope is eight bytes; a frame size below that still
+    // carries a byte a frame, so the body always ends.
     let chunk = frame_max.saturating_sub(8).max(1);
     frames.extend(
         body.chunks(chunk)
             .map(|part| Frame::new(Kind::Body, channel, part.to_vec())),
     );
-    frames
+    Ok(frames)
 }
 
 /// The content that follows a publish or a deliver: the properties and
@@ -196,7 +211,9 @@ pub fn read(reader: &mut impl BufRead) -> Result<(Properties, Vec<u8>)> {
         _ => return Err(protocol_error("content without its header")),
     };
     ceiling::within(size, MAX_BODY, "Xmip reads in one body")?;
-    let mut body = Vec::with_capacity(size);
+    // The size is the peer's word: what is held grows with the body frames
+    // as they arrive, never to a size claimed before a byte of it was sent.
+    let mut body = Vec::new();
     while body.len() < size {
         match read_frame(reader)? {
             Some(frame) if frame.kind == Kind::Body => body.extend_from_slice(&frame.payload),
@@ -224,13 +241,16 @@ mod tests {
     use crate::method::basic_ack;
 
     fn wire(frames: &[Frame]) -> Vec<u8> {
-        frames.iter().flat_map(Frame::encode).collect()
+        frames
+            .iter()
+            .flat_map(|frame| frame.encode().expect("framed"))
+            .collect()
     }
 
     #[test]
     fn content_is_a_header_and_the_body_frames_it_announces() {
         let body = vec![0x2a; 1000];
-        let frames = frames(1, &Properties::octets(true), &body, 408);
+        let frames = frames(1, &Properties::octets(true), &body, 408).expect("framed");
         assert_eq!(frames.len(), 4, "a header and three bodies of 400");
         assert_eq!(frames[0].kind, Kind::Header);
         assert_eq!(&frames[0].payload[..4], &[0, 60, 0, 0]);
@@ -241,10 +261,10 @@ mod tests {
         assert_eq!(frames[1].payload.len(), 400);
         let (properties, taken) = read(&mut wire(&frames).as_slice()).expect("content");
         assert_eq!((properties, taken), (Properties::octets(true), body));
-        let empty = super::frames(1, &Properties::octets(false), b"", 16);
+        let empty = super::frames(1, &Properties::octets(false), b"", 16).expect("framed");
         assert_eq!(empty.len(), 1, "an empty body is a header alone");
         assert_eq!(*empty[0].payload.last().expect("mode"), TRANSIENT);
-        let (_, body) = read(&mut empty[0].encode().as_slice()).expect("empty");
+        let (_, body) = read(&mut wire(&empty).as_slice()).expect("empty");
         assert_eq!(body, [] as [u8; 0]);
     }
 
@@ -263,27 +283,31 @@ mod tests {
             message_id: Some("0b6f5a52-7c1e-4d0a-9a4e-3f1d2c8b9e70".to_string()),
             user_id: None,
         };
-        let frames = frames(1, &properties, b"{}", 4096);
+        let frames = frames(1, &properties, b"{}", 4096).expect("framed");
         let (taken, body) = read(&mut wire(&frames).as_slice()).expect("content");
         assert_eq!((taken, body), (properties, b"{}".to_vec()));
         let bare = Properties::default();
-        let (taken, _) =
-            read(&mut wire(&super::frames(1, &bare, b"x", 64)).as_slice()).expect("bare");
+        let sent = super::frames(1, &bare, b"x", 64).expect("framed");
+        let (taken, _) = read(&mut wire(&sent).as_slice()).expect("bare");
         assert_eq!(taken, bare, "no content type, no headers, transient");
+        let named = Properties::octets(true).keyed(Some("k".repeat(256).as_str()));
+        let error = super::frames(1, &named, b"x", 64).expect_err("a message-id of 256 bytes");
+        assert!(error.message.contains("a short string of 256"), "{error}");
     }
 
     #[test]
     fn what_is_not_content_is_refused() {
-        let method = basic_ack(1).frame(1).encode();
+        let method = wire(&[basic_ack(1).frame(1)]);
         assert!(read(&mut method.as_slice()).is_err(), "no header");
-        let cut = wire(&frames(1, &Properties::octets(true), b"abc", 16)[..1]);
+        let framed = frames(1, &Properties::octets(true), b"abc", 16).expect("framed");
+        let cut = wire(&framed[..1]);
         assert!(read(&mut cut.as_slice()).is_err(), "broke off");
         let mut huge = Vec::new();
         huge.u16_be(CLASS_BASIC)
             .u16_be(0)
             .u64_be(u64::MAX)
             .u16_be(0);
-        let bytes = Frame::new(Kind::Header, 1, huge).encode();
+        let bytes = wire(&[Frame::new(Kind::Header, 1, huge)]);
         assert!(read(&mut bytes.as_slice()).is_err(), "over the limit");
         let mut short = Vec::new();
         short
@@ -291,7 +315,7 @@ mod tests {
             .u16_be(0)
             .u64_be(0)
             .u16_be(HAS_HEADERS);
-        let bytes = Frame::new(Kind::Header, 1, short).encode();
+        let bytes = wire(&[Frame::new(Kind::Header, 1, short)]);
         assert!(
             read(&mut bytes.as_slice()).is_err(),
             "headers announced, not there"
@@ -305,8 +329,8 @@ mod tests {
         let mut header = Vec::new();
         header.u16_be(HAS_TIMESTAMP | HAS_TYPE | HAS_USER_ID);
         header.u64_be(1_700_000_000);
-        header.short_string("order");
-        header.short_string("c1");
+        header.short_string("order").expect("type");
+        header.short_string("c1").expect("user-id");
         let properties = Properties::read(&mut Cursor::new(&header)).expect("read");
         assert_eq!(properties.user_id.as_deref(), Some("c1"));
     }

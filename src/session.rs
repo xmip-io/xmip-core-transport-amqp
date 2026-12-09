@@ -27,7 +27,7 @@ use crate::method::{
     self, BASIC_ACK, BASIC_CONSUME, BASIC_PUBLISH, BASIC_REJECT, CHANNEL_CLOSE, CHANNEL_CLOSE_OK,
     CHANNEL_OPEN, CONNECTION_CLOSE, CONNECTION_CLOSE_OK, Method, QUEUE_DECLARE,
 };
-use crate::wire::{Frame, Kind, MAX_FRAME, len32, read_frame};
+use crate::wire::{Frame, Kind, MAX_FRAME, read_frame};
 
 mod opening;
 
@@ -72,12 +72,14 @@ pub enum Event {
 pub type Queues = BTreeMap<String, Vec<Vec<u8>>>;
 
 /// The one consumer a session serves: its tag, queue and channel.
+#[derive(Debug)]
 struct Consumer {
     tag: String,
     queue: String,
     channel: u16,
 }
 
+#[derive(Debug)]
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -163,17 +165,17 @@ impl Session {
             let Some(frame) = read_frame(&mut self.reader)? else {
                 return Ok(None);
             };
+            let channel = frame.channel;
             let method = match frame.kind {
-                Kind::Method => Method::of(&frame)?,
+                Kind::Method => Method::of(frame)?,
                 Kind::Heartbeat => {
-                    self.write(&Frame::new(Kind::Heartbeat, 0, Vec::new()).encode())?;
+                    self.write(&Frame::new(Kind::Heartbeat, 0, Vec::new()).encode()?)?;
                     continue;
                 }
                 Kind::Header | Kind::Body => {
                     return Err(protocol_error("content with no publish before it"));
                 }
             };
-            let channel = frame.channel;
             let event = match method.id {
                 CHANNEL_OPEN => {
                     self.say(channel, &method::channel_open_ok())?;
@@ -186,8 +188,11 @@ impl Session {
                 }
                 QUEUE_DECLARE => {
                     let queue = method::queue_of(&method)?;
+                    // The message count is a long: past what it holds, it
+                    // says the most it can, a ceiling.
                     let held = self.queues.get(&queue).map_or(0, Vec::len);
-                    self.say(channel, &method::queue_declare_ok(&queue, len32(held)))?;
+                    let held = u32::try_from(held).unwrap_or(u32::MAX);
+                    self.say(channel, &method::queue_declare_ok(&queue, held)?)?;
                     Event::Declared(queue)
                 }
                 BASIC_CONSUME => {
@@ -197,7 +202,7 @@ impl Session {
                     } else {
                         tag
                     };
-                    self.say(channel, &method::basic_consume_ok(&tag))?;
+                    self.say(channel, &method::basic_consume_ok(&tag)?)?;
                     self.consumer = Some(Consumer {
                         tag,
                         queue: queue.clone(),
@@ -272,7 +277,8 @@ impl Session {
     /// queue for when it does.
     ///
     /// # Errors
-    /// Where the client went away.
+    /// Where the client went away, or the queue or the consumer's tag is
+    /// longer than a short string holds.
     pub fn deliver(&mut self, queue: &str, body: &[u8]) -> Result<()> {
         let Some((tag, channel)) = self
             .consumer
@@ -287,16 +293,16 @@ impl Session {
             return Ok(());
         };
         self.delivery_tag += 1;
-        let deliver = method::basic_deliver(&tag, self.delivery_tag, "", queue);
+        let deliver = method::basic_deliver(&tag, self.delivery_tag, "", queue)?;
         self.say(channel, &deliver)?;
-        for frame in content::frames(channel, &Properties::octets(true), body, MAX_FRAME) {
-            self.write(&frame.encode())?;
+        for frame in content::frames(channel, &Properties::octets(true), body, MAX_FRAME)? {
+            self.write(&frame.encode()?)?;
         }
         Ok(())
     }
 
     fn say(&mut self, channel: u16, method: &Method) -> Result<()> {
-        self.write(&method.frame(channel).encode())
+        self.write(&method.frame(channel).encode()?)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {

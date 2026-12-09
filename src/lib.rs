@@ -19,9 +19,9 @@
 //! `method` the methods, `content` the header and body frames, `client`
 //! and `session` the two ends, and [`presenting`] who a Location logs in
 //! as, the password the secret it names holds, read as it connects. The
-//! `rabbitmq` technology speaks through them. Publisher confirms are `confirm`'s, since 2026-09-26. Transactions,
-//! TLS and AMQP 1.0 — a different protocol under the same name — are the
-//! next layers.
+//! `rabbitmq` technology speaks through them. Publisher confirms are
+//! `confirm`'s, since 2026-09-26. Transactions, TLS and AMQP 1.0 — a
+//! different protocol under the same name — are the next layers.
 //!
 //! The origin URI carries what the frame knew:
 //! `amqp://broker/exchange/routing.key?delivery-tag=1`.
@@ -94,7 +94,7 @@ pub use wire::Frame;
 use xcore::settings::Settings;
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AmqpTransport {
     broker: String,
     exchange: String,
@@ -117,12 +117,17 @@ impl AmqpTransport {
     /// Speak to the broker at `broker`: consume `queue`, publish to
     /// `exchange` under `routing_key`.
     #[must_use]
-    pub fn new(broker: impl Into<String>, exchange: &str, routing_key: &str, queue: &str) -> Self {
+    pub fn new(
+        broker: impl Into<String>,
+        exchange: impl Into<String>,
+        routing_key: impl Into<String>,
+        queue: impl Into<String>,
+    ) -> Self {
         Self {
             broker: broker.into(),
-            exchange: exchange.to_string(),
-            routing_key: routing_key.to_string(),
-            queue: queue.to_string(),
+            exchange: exchange.into(),
+            routing_key: routing_key.into(),
+            queue: queue.into(),
             presenting: Presenting::default(),
             timeout: None,
             publishers: Pool::new(),
@@ -670,10 +675,9 @@ mod tests {
                 .logging_in(Login::new("guest", "wrong"))
                 .timing_out_after(Duration::from_secs(2))
                 .connect()
-                .err()
-                .expect("refused")
+                .expect_err("refused")
         });
-        let refused = far_end.accept_one(&listener).err().expect("refused");
+        let refused = far_end.accept_one(&listener).expect_err("refused");
         assert!(refused.message.contains("403"), "{refused}");
         let error = stranger.join().expect("thread");
         assert!(!error.retryable, "{error}");
@@ -690,8 +694,10 @@ mod tests {
         let mut head = wire::PROTOCOL_HEADER.to_vec();
         head.extend(
             method::connection_start_ok("guest", "wrong")
+                .expect("written")
                 .frame(0)
-                .encode(),
+                .encode()
+                .expect("framed"),
         );
         let answer = transport::unread::answered_over_unread(&address, &head, 0xCE, |stream| {
             let mut reader = std::io::BufReader::new(stream);
@@ -699,7 +705,7 @@ mod tests {
                 .and_then(|_start| wire::read_frame(&mut reader))
                 .and_then(|close| {
                     let close = close.ok_or_else(|| protocol_error("closed unanswered"))?;
-                    method::close_of(&method::Method::of(&close)?)
+                    method::close_of(&method::Method::of(close)?)
                 })
         });
         let (code, _) = answer.expect("the connection.close");
@@ -742,7 +748,7 @@ mod tests {
         kept.set("partner-x.amqp", Password, &format!("{drawn}-wrong"));
         let sending = near.clone();
         let sender = std::thread::spawn(move || sending.send("order.placed", b"x").err());
-        let refused = far_end.accept_one(&listener).err().expect("refused");
+        let refused = far_end.accept_one(&listener).expect_err("refused");
         assert!(refused.message.contains("403"), "{refused}");
         let wrong = sender.join().expect("thread").expect("refused");
         assert!(wrong.message.contains("403 ACCESS_REFUSED"), "{wrong}");
@@ -810,6 +816,11 @@ mod tests {
             std::io::Read::read_exact(&mut stream, &mut header).expect("header");
             std::io::Write::write_all(&mut stream, b"220 mail\r\n").expect("write");
             // Stay open until the client has read the greeting and gone.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the stand-in only waits for the client to go; how it goes is not \
+                          what is tested"
+            )]
             let _ = std::io::Read::read(&mut stream, &mut header);
         });
         let Err(error) = AmqpTransport::new(address, "e", "k", "q")

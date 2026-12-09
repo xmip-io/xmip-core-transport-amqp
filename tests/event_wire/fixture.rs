@@ -14,14 +14,13 @@ use audit_file::FileSink;
 use audit_file::temporary::Folder;
 use authorize_party::PartyPolicy;
 use event::Event;
-use event::binding::Rules;
 use event::filter::Filter;
 use event::outcome::Outcome;
 use node::Stage;
 use xcluster::delivery::hub::{EventSubscription, Hub};
 use xcluster::delivery::subscriber::fixture;
 use xcore::{JourneyId, PartyId};
-use xmip_core_transport_amqp::event_wire::{AmqpEventRules, EventWire, Exchange, carried};
+use xmip_core_transport_amqp::event_wire::{EventWire, Exchange};
 use xmip_core_transport_amqp::{Credentials, Publish, Session};
 
 /// The subscriber, a remote Party.
@@ -108,11 +107,4 @@ pub fn wire(address: &str) -> EventWire {
     EventWire::new()
         .to(PARTY, exchange)
         .timing_out_after(TIMEOUT)
-}
-
-pub fn read_back(publish: &Publish) -> Event {
-    let wire_event = AmqpEventRules
-        .read(&carried(&publish.properties, &publish.body))
-        .expect("a WireEvent");
-    wire_event.event().expect("a Xmip Event")
 }

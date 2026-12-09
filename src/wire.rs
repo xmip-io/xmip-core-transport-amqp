@@ -17,13 +17,17 @@ use std::io::BufRead;
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use net::ceiling;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
 
 /// The octet every frame ends with.
 const FRAME_END: u8 = 0xCE;
 
-/// The largest frame Xmip will read, and what it asks for in tune-ok.
-pub const MAX_FRAME: usize = 1024 * 1024;
+/// The largest frame Xmip will read, and what it asks for in tune and
+/// tune-ok, as they carry it: a long.
+pub const TUNED_FRAME_MAX: u32 = 1024 * 1024;
+
+/// [`TUNED_FRAME_MAX`] as a length: the largest frame Xmip will read.
+pub const MAX_FRAME: usize = TUNED_FRAME_MAX as usize;
 
 /// The protocol header a connection opens with: `AMQP`, then 0, 0, 9, 1.
 pub const PROTOCOL_HEADER: &[u8] = b"AMQP\x00\x00\x09\x01";
@@ -86,15 +90,17 @@ impl Frame {
     }
 
     /// The frame as bytes, frame-end included.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// A payload longer than its long length holds.
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(self.payload.len() + 8);
         out.byte(self.kind.octet())
             .u16_be(self.channel)
-            .u32_be(len32(self.payload.len()))
+            .u32_be(prefix(self.payload.len(), "a frame's payload")?)
             .bytes(&self.payload)
             .byte(FRAME_END);
-        out
+        Ok(out)
     }
 }
 
@@ -114,10 +120,7 @@ pub fn read_frame(reader: &mut impl BufRead) -> Result<Option<Frame>> {
     let channel = cursor.u16_be()?;
     let size = cursor.u32_be()? as usize;
     ceiling::within(size, MAX_FRAME, "Xmip reads in one frame")?;
-    let mut payload = vec![0u8; size + 1];
-    reader
-        .read_exact(&mut payload)
-        .map_err(|e| classify("reading a frame payload", &e))?;
+    let mut payload = net::read::exact(reader, size + 1, "a frame payload")?;
     if payload.pop() != Some(FRAME_END) {
         return Err(protocol_error("a frame that does not end in 0xCE"));
     }
@@ -128,12 +131,18 @@ pub fn read_frame(reader: &mut impl BufRead) -> Result<Option<Frame>> {
     }))
 }
 
-/// A length as the wire writes it, saturating rather than wrapping: a
-/// payload longer than a `u32` cannot be framed and is refused where it is
-/// built.
-#[must_use]
-pub fn len32(length: usize) -> u32 {
-    u32::try_from(length).unwrap_or(u32::MAX)
+/// `length` as the prefix `T` that counts it on the wire, or the refusal: a
+/// prefix that says other than the bytes after it is never written, and a
+/// short string is never cut. `field` names what is counted.
+///
+/// # Errors
+/// Where `length` is more than `T` holds.
+pub(crate) fn prefix<T: TryFrom<usize>>(length: usize, field: &str) -> Result<T> {
+    T::try_from(length).map_err(|_| {
+        protocol_error(format!(
+            "{field} of {length} bytes is more than its length prefix holds"
+        ))
+    })
 }
 
 /// AMQP's own shapes, read off codec's cursor in the order a method
@@ -162,7 +171,7 @@ pub trait Amqp<'a> {
 
 impl<'a> Amqp<'a> for Cursor<'a> {
     fn short_string(&mut self) -> Result<String> {
-        let length = self.byte()? as usize;
+        let length = usize::from(self.byte()?);
         text(self.take(length)?)
     }
 
@@ -178,14 +187,20 @@ impl<'a> Amqp<'a> for Cursor<'a> {
 }
 
 /// AMQP's own shapes, written beside codec's [`ByteWriter`]; every method
-/// returns the buffer so calls chain with the writer's.
+/// returns the buffer so calls chain with the writer's, each length only
+/// where it fits its prefix ([`prefix`]).
 pub trait AmqpWrite {
-    /// A short string: an octet of length, then the bytes. Longer than 255
-    /// bytes is truncated, which only a malformed name could be.
-    fn short_string(&mut self, value: &str) -> &mut Self;
+    /// A short string: an octet of length, then the bytes.
+    ///
+    /// # Errors
+    /// A string longer than 255 bytes: it is refused, never cut.
+    fn short_string(&mut self, value: &str) -> Result<&mut Self>;
 
     /// A long string: a long of length, then the bytes.
-    fn long_string(&mut self, value: &[u8]) -> &mut Self;
+    ///
+    /// # Errors
+    /// More bytes than a long counts.
+    fn long_string(&mut self, value: &[u8]) -> Result<&mut Self>;
 
     /// An empty field table — a long zero. [`table`] reads the ones a
     /// broker sends.
@@ -193,31 +208,37 @@ pub trait AmqpWrite {
 
     /// A field table of long-string values: the properties each side
     /// presents.
-    fn string_table(&mut self, entries: &[(&str, &str)]) -> &mut Self;
+    ///
+    /// # Errors
+    /// A key longer than a short string holds, or a value or the table
+    /// longer than a long counts.
+    fn string_table(&mut self, entries: &[(&str, &str)]) -> Result<&mut Self>;
 }
 
 impl AmqpWrite for Vec<u8> {
-    fn short_string(&mut self, value: &str) -> &mut Self {
-        let bytes = value.as_bytes();
-        let length = u8::try_from(bytes.len()).unwrap_or(u8::MAX);
-        self.byte(length).bytes(&bytes[..length as usize])
+    fn short_string(&mut self, value: &str) -> Result<&mut Self> {
+        Ok(self
+            .byte(prefix(value.len(), "a short string")?)
+            .bytes(value.as_bytes()))
     }
 
-    fn long_string(&mut self, value: &[u8]) -> &mut Self {
-        self.u32_be(len32(value.len())).bytes(value)
+    fn long_string(&mut self, value: &[u8]) -> Result<&mut Self> {
+        Ok(self
+            .u32_be(prefix(value.len(), "a long string")?)
+            .bytes(value))
     }
 
     fn empty_table(&mut self) -> &mut Self {
         self.u32_be(0)
     }
 
-    fn string_table(&mut self, entries: &[(&str, &str)]) -> &mut Self {
+    fn string_table(&mut self, entries: &[(&str, &str)]) -> Result<&mut Self> {
         let mut inner = Vec::new();
         for (key, value) in entries {
             inner
-                .short_string(key)
+                .short_string(key)?
                 .byte(b'S')
-                .long_string(value.as_bytes());
+                .long_string(value.as_bytes())?;
         }
         self.long_string(&inner)
     }
@@ -259,7 +280,7 @@ mod tests {
     #[test]
     fn a_frame_round_trips_through_its_envelope() {
         let frame = Frame::new(Kind::Method, 1, vec![0, 10, 0, 11]);
-        let bytes = frame.encode();
+        let bytes = frame.encode().expect("framed");
         assert_eq!(bytes[0], 1);
         assert_eq!(&bytes[1..3], &[0, 1]);
         assert_eq!(&bytes[3..7], &[0, 0, 0, 4]);
@@ -279,7 +300,7 @@ mod tests {
             read_frame(&mut &b"AMQP\x00\x00\x09\x01"[..]).is_err(),
             "type"
         );
-        let mut bad_end = Frame::new(Kind::Body, 1, vec![7]).encode();
+        let mut bad_end = Frame::new(Kind::Body, 1, vec![7]).encode().expect("framed");
         *bad_end.last_mut().expect("last") = 0;
         assert!(read_frame(&mut bad_end.as_slice()).is_err(), "frame end");
         let huge = [3u8, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF];
@@ -288,16 +309,22 @@ mod tests {
         assert!(read_frame(&mut &short[..]).is_err(), "ends mid-payload");
     }
 
-    #[test]
-    fn every_value_encoding_round_trips() {
+    /// Every primitive and every one of AMQP's own shapes, written.
+    fn values() -> Result<Vec<u8>> {
         let mut out = Vec::new();
         out.byte(7)
             .u16_be(4096)
             .u32_be(131_072)
             .u64_be(u64::MAX)
-            .short_string("orders")
-            .long_string(b"a longer one")
+            .short_string("orders")?
+            .long_string(b"a longer one")?
             .empty_table();
+        Ok(out)
+    }
+
+    #[test]
+    fn every_value_encoding_round_trips() {
+        let out = values().expect("written");
         let mut cursor = Cursor::new(&out);
         assert_eq!(cursor.byte().expect("octet"), 7);
         assert_eq!(cursor.u16_be().expect("short"), 4096);
@@ -310,38 +337,65 @@ mod tests {
         let error = cursor.long_string().expect_err("nothing left");
         assert!(error.message.contains("runs past"), "{}", error.message);
         assert!(!error.retryable);
-        assert_eq!(len32(usize::MAX), u32::MAX);
-        let mut long_name = Vec::new();
-        long_name.short_string(&"x".repeat(300));
-        assert_eq!(long_name.len(), 256, "a short string stops at 255 bytes");
+    }
+
+    #[test]
+    fn a_length_more_than_its_prefix_holds_is_refused_and_nothing_written() {
+        let mut out = Vec::new();
+        let fits = "x".repeat(255);
+        assert_eq!(out.short_string(&fits).expect("fits").len(), 256);
+        out.clear();
+        let error = out
+            .short_string(&"x".repeat(256))
+            .expect_err("over what an octet counts");
+        assert!(
+            error.message.contains("a short string of 256 bytes"),
+            "{error}"
+        );
+        assert!(!error.retryable);
+        assert!(
+            out.is_empty(),
+            "no prefix that says other than what follows"
+        );
+        let error = prefix::<u32>(usize::MAX, "a long string").expect_err("over a long");
+        assert!(error.message.contains("length prefix"), "{error}");
+    }
+
+    /// A field table as a broker sends one: a long string, a long int, a
+    /// nested table and a void.
+    fn broker_table() -> Result<Vec<u8>> {
+        let mut inner = Vec::new();
+        inner.short_string("publish")?.byte(b't').byte(1);
+        let mut out = Vec::new();
+        out.short_string("product")?
+            .byte(b'S')
+            .long_string(b"RabbitMQ")?
+            .short_string("channel_max")?
+            .byte(b'I')
+            .i32_be(2047)
+            .short_string("capabilities")?
+            .byte(b'F')
+            .long_string(&inner)?
+            .short_string("nothing")?
+            .byte(b'V');
+        Ok(out)
     }
 
     #[test]
     fn a_field_table_reads_the_types_a_broker_sends() {
-        let mut inner = Vec::new();
-        inner.short_string("publish").byte(b't').byte(1);
-        let mut out = Vec::new();
-        out.short_string("product")
-            .byte(b'S')
-            .long_string(b"RabbitMQ")
-            .short_string("channel_max")
-            .byte(b'I')
-            .i32_be(2047)
-            .short_string("capabilities")
-            .byte(b'F')
-            .long_string(&inner)
-            .short_string("nothing")
-            .byte(b'V');
+        let out = broker_table().expect("written");
         let pairs = table(&out).expect("table");
         assert_eq!(pairs[0], ("product".into(), "RabbitMQ".into()));
         assert_eq!(pairs[1], ("channel_max".into(), "2047".into()));
         assert!(pairs[2].1.contains("publish"));
         assert_eq!(pairs[3], ("nothing".into(), String::new()));
         let mut unknown = Vec::new();
-        unknown.short_string("x").byte(b'?');
+        unknown.short_string("x").expect("written").byte(b'?');
         assert_eq!(table(&unknown).expect("stops"), [] as [(String, String); 0]);
         let mut written = Vec::new();
-        written.string_table(&[("product", "xmip")]);
+        written
+            .string_table(&[("product", "xmip")])
+            .expect("written");
         let written = Cursor::new(&written).long_string().expect("table");
         assert_eq!(
             table(written).expect("read back"),
