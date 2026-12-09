@@ -114,5 +114,5 @@ pub fn read_back(publish: &Publish) -> Event {
     let wire_event = AmqpEventRules
         .read(&carried(&publish.properties, &publish.body))
         .expect("a WireEvent");
-    wire_event.event().expect("an Xmip Event")
+    wire_event.event().expect("a Xmip Event")
 }
