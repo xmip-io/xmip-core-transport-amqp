@@ -15,6 +15,7 @@
 //! [`Session::nacking`], which is how a far end shows a publisher a broker
 //! that could not take a message, and the publisher's retry.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -42,13 +43,13 @@ pub struct Publish {
 
 impl Publish {
     /// The queue a session keeps it under: the routing key through the
-    /// default exchange, `exchange/routing-key` through any other.
+    /// default exchange, lent, `exchange/routing-key` through any other.
     #[must_use]
-    pub fn queue(&self) -> String {
+    pub fn queue(&self) -> Cow<'_, str> {
         if self.exchange.is_empty() {
-            self.routing_key.clone()
+            Cow::Borrowed(&self.routing_key)
         } else {
-            format!("{}/{}", self.exchange, self.routing_key)
+            Cow::Owned(format!("{}/{}", self.exchange, self.routing_key))
         }
     }
 }
@@ -280,11 +281,10 @@ impl Session {
     /// Where the client went away, or the queue or the consumer's tag is
     /// longer than a short string holds.
     pub fn deliver(&mut self, queue: &str, body: &[u8]) -> Result<()> {
-        let Some((tag, channel)) = self
+        let Some(consumer) = self
             .consumer
             .as_ref()
             .filter(|consumer| consumer.queue == queue)
-            .map(|consumer| (consumer.tag.clone(), consumer.channel))
         else {
             self.queues
                 .entry(queue.to_string())
@@ -292,14 +292,14 @@ impl Session {
                 .push(body.to_vec());
             return Ok(());
         };
+        let channel = consumer.channel;
         self.delivery_tag = confirm::next(self.delivery_tag)?;
-        let deliver = method::basic_deliver(&tag, self.delivery_tag, "", queue)?;
-        self.say(channel, &deliver)?;
+        let deliver = method::basic_deliver(&consumer.tag, self.delivery_tag, "", queue)?;
         let properties = Properties::octets(DeliveryMode::Persistent);
-        for frame in content::frames(channel, &properties, body, MAX_FRAME)? {
-            self.write(&frame.encode()?)?;
-        }
-        Ok(())
+        // The deliver, its header and its body in one write.
+        let mut frames = deliver.frame(channel).encode()?;
+        content::put(&mut frames, channel, &properties, body, MAX_FRAME)?;
+        self.write(&frames)
     }
 
     fn say(&mut self, channel: u16, method: &Method) -> Result<()> {

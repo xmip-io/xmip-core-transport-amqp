@@ -96,13 +96,24 @@ impl Frame {
     pub fn encode(&self) -> Result<Vec<u8>> {
         // A capacity is a hint: at its ceiling the vector grows as it must.
         let mut out = Vec::with_capacity(self.payload.len().saturating_add(8));
-        out.byte(self.kind.octet())
-            .u16_be(self.channel)
-            .u32_be(prefix(self.payload.len(), "a frame's payload")?)
-            .bytes(&self.payload)
-            .byte(FRAME_END);
+        put_frame(&mut out, self.kind, self.channel, &self.payload)?;
         Ok(out)
     }
+}
+
+/// Append a frame of `kind` on `channel` to `out`, frame-end included,
+/// its payload written from where it is held.
+///
+/// # Errors
+/// A payload longer than its long length holds; nothing is written then.
+pub fn put_frame(out: &mut Vec<u8>, kind: Kind, channel: u16, payload: &[u8]) -> Result<()> {
+    let length: u32 = prefix(payload.len(), "a frame's payload")?;
+    out.byte(kind.octet())
+        .u16_be(channel)
+        .u32_be(length)
+        .bytes(payload)
+        .byte(FRAME_END);
+    Ok(())
 }
 
 /// Read one frame, or `None` when the peer closed between frames.

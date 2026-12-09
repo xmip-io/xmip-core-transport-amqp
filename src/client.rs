@@ -144,9 +144,7 @@ impl Client {
         let mut frames = method::basic_publish(exchange, routing_key)?
             .frame(1)
             .encode()?;
-        for frame in content::frames(1, properties, body, self.frame_max)? {
-            frames.extend(frame.encode()?);
-        }
+        content::put(&mut frames, 1, properties, body, self.frame_max)?;
         self.write(&frames)?;
         self.confirming = numbered;
         Ok(())
