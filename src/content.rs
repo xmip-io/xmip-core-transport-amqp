@@ -18,9 +18,9 @@ use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use net::MAX_BODY;
 use net::ceiling;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
-use crate::wire::{Amqp, AmqpWrite, Frame, Kind, prefix, put_frame, read_frame, table};
+use crate::wire::{Amqp, AmqpWrite, Frame, Kind, put_frame, read_frame, table};
 
 /// The class a content header names.
 const CLASS_BASIC: u16 = 60;
@@ -196,7 +196,7 @@ pub fn put(
     header
         .u16_be(CLASS_BASIC)
         .u16_be(0)
-        .u64_be(prefix(body.len(), "a body")?);
+        .u64_be(fitting(body.len(), "a body over its eight-byte size")?);
     properties.write(&mut header)?;
     // A frame's envelope is eight bytes; a frame size below that still
     // carries a byte a frame, so the body always ends.
@@ -252,14 +252,7 @@ fn header_of(frame: &Frame) -> Result<(Properties, usize)> {
     let mut cursor = Cursor::new(&frame.payload);
     cursor.u16_be()?;
     cursor.u16_be()?;
-    let size = cursor.u64_be()?;
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the size did not fit, which the message says \
-                  with the size"
-    )]
-    let size = usize::try_from(size)
-        .map_err(|_| protocol_error(format!("a body of {size} bytes, too long to hold")))?;
+    let size = fitting(cursor.u64_be()?, "a body past what this machine addresses")?;
     Ok((Properties::read(&mut cursor)?, size))
 }
 
@@ -337,7 +330,12 @@ mod tests {
         let named =
             Properties::octets(DeliveryMode::Persistent).keyed(Some("k".repeat(256).as_str()));
         let error = framed(&named, b"x", 64).expect_err("a message-id of 256 bytes");
-        assert!(error.message.contains("a short string of 256"), "{error}");
+        assert!(
+            error
+                .message
+                .contains("a short string over its one-byte length: 256"),
+            "{error}"
+        );
     }
 
     #[test]

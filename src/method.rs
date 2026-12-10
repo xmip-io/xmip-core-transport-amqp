@@ -404,7 +404,12 @@ mod tests {
     fn a_name_longer_than_a_short_string_holds_is_refused_never_cut() {
         let long = "q".repeat(256);
         let error = queue_declare(&long).expect_err("a queue name of 256 bytes");
-        assert!(error.message.contains("a short string of 256"), "{error}");
+        assert!(
+            error
+                .message
+                .contains("a short string over its one-byte length: 256"),
+            "{error}"
+        );
         assert!(!error.retryable);
         assert_matches!(basic_publish("", &long), Err(_), "a routing key");
         assert_matches!(queue_declare(&"q".repeat(255)), Ok(_), "255 bytes fit");

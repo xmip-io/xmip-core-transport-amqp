@@ -17,7 +17,7 @@ use std::io::BufRead;
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use net::ceiling;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
 /// The octet every frame ends with.
 const FRAME_END: u8 = 0xCE;
@@ -107,7 +107,7 @@ impl Frame {
 /// # Errors
 /// A payload longer than its long length holds; nothing is written then.
 pub fn put_frame(out: &mut Vec<u8>, kind: Kind, channel: u16, payload: &[u8]) -> Result<()> {
-    let length: u32 = prefix(payload.len(), "a frame's payload")?;
+    let length: u32 = fitting(payload.len(), "a frame payload over its four-byte length")?;
     out.byte(kind.octet())
         .u16_be(channel)
         .u32_be(length)
@@ -144,25 +144,6 @@ pub fn read_frame(reader: &mut impl BufRead) -> Result<Option<Frame>> {
         channel,
         payload,
     }))
-}
-
-/// `length` as the prefix `T` that counts it on the wire, or the refusal: a
-/// prefix that says other than the bytes after it is never written, and a
-/// short string is never cut. `field` names what is counted.
-///
-/// # Errors
-/// Where `length` is more than `T` holds.
-#[expect(
-    clippy::map_err_ignore,
-    reason = "a TryFromIntError says only that the length did not fit, which the message says \
-              with the length"
-)]
-pub(crate) fn prefix<T: TryFrom<usize>>(length: usize, field: &str) -> Result<T> {
-    T::try_from(length).map_err(|_| {
-        protocol_error(format!(
-            "{field} of {length} bytes is more than its length prefix holds"
-        ))
-    })
 }
 
 /// AMQP's own shapes, read off codec's cursor in the order a method
@@ -208,7 +189,8 @@ impl<'a> Amqp<'a> for Cursor<'a> {
 
 /// AMQP's own shapes, written beside codec's [`ByteWriter`]; every method
 /// returns the buffer so calls chain with the writer's, each length only
-/// where it fits its prefix ([`prefix`]).
+/// where it fits its prefix ([`fitting`]): a prefix that says other than
+/// the bytes after it is never written, and a short string is never cut.
 pub trait AmqpWrite {
     /// A short string: an octet of length, then the bytes.
     ///
@@ -238,13 +220,19 @@ pub trait AmqpWrite {
 impl AmqpWrite for Vec<u8> {
     fn short_string(&mut self, value: &str) -> Result<&mut Self> {
         Ok(self
-            .byte(prefix(value.len(), "a short string")?)
+            .byte(fitting(
+                value.len(),
+                "a short string over its one-byte length",
+            )?)
             .bytes(value.as_bytes()))
     }
 
     fn long_string(&mut self, value: &[u8]) -> Result<&mut Self> {
         Ok(self
-            .u32_be(prefix(value.len(), "a long string")?)
+            .u32_be(fitting(
+                value.len(),
+                "a long string over its four-byte length",
+            )?)
             .bytes(value))
     }
 
@@ -374,7 +362,9 @@ mod tests {
             .short_string(&"x".repeat(256))
             .expect_err("over what an octet counts");
         assert!(
-            error.message.contains("a short string of 256 bytes"),
+            error
+                .message
+                .contains("a short string over its one-byte length: 256"),
             "{error}"
         );
         assert!(!error.retryable);
@@ -382,8 +372,6 @@ mod tests {
             out.is_empty(),
             "no prefix that says other than what follows"
         );
-        let error = prefix::<u32>(usize::MAX, "a long string").expect_err("over a long");
-        assert!(error.message.contains("length prefix"), "{error}");
     }
 
     /// A field table as a broker sends one: a long string, a long int, a
