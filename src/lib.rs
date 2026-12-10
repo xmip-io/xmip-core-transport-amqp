@@ -1,4 +1,12 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "a Party's bytes are read checked; a test indexes what it built"
+    )
+)]
 
 //! Streams that arrive as AMQP messages. One basic.publish or basic.deliver
 //! is one Stream, the exchange and routing key kept beside it.
@@ -17,11 +25,19 @@
 //! publish with a content header, consume and acknowledge — the one AMQP
 //! 0-9-1 in the estate: `wire` is the frame and its value encodings,
 //! `method` the methods, `content` the header and body frames, `client`
-//! and `session` the two ends, and [`presenting`] who a Location logs in
-//! as, the password the secret it names holds, read as it connects. The
-//! `rabbitmq` technology speaks through them. Publisher confirms are `confirm`'s, since 2026-09-26. Transactions,
-//! TLS and AMQP 1.0 — a different protocol under the same name — are the
-//! next layers.
+//! and `session` the two ends, [`publisher`] the connection a send
+//! publishes on, and [`presenting`] who a Location logs in as, the
+//! password the secret it names holds, read as it connects. Publisher
+//! confirms are `confirm`'s, since 2026-09-26. Transactions, TLS and AMQP
+//! 1.0 — a different protocol under the same name — are the next layers.
+//!
+//! The `rabbitmq` technology is an [`AmqpTransport`] in its own idiom, not
+//! a second transport (since 2026-12-10): its queue published to through
+//! the default exchange under the queue's own name, declared durable
+//! before a connection's first publish to it ([`publisher::Declaring`]),
+//! every message persistent ([`AmqpTransport::marking`]); its own target,
+//! origin URIs and words around [`AmqpTransport::publish_to`],
+//! [`AmqpTransport::received`] and [`AmqpTransport::taken`].
 //!
 //! The origin URI carries what the frame knew:
 //! `amqp://broker/exchange/routing.key?delivery-tag=1`.
@@ -41,6 +57,8 @@ pub mod acknowledging;
 #[cfg(feature = "default")]
 pub mod client;
 #[cfg(feature = "default")]
+mod configured;
+#[cfg(feature = "default")]
 pub mod confirm;
 #[cfg(feature = "default")]
 pub mod content;
@@ -49,9 +67,13 @@ pub mod declaration;
 #[cfg(feature = "default")]
 pub mod event_wire;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 pub mod method;
 #[cfg(feature = "declaration")]
 pub mod presenting;
+#[cfg(feature = "default")]
+pub mod publisher;
 #[cfg(feature = "default")]
 pub mod session;
 #[cfg(feature = "default")]
@@ -67,7 +89,7 @@ pub use acknowledging::acknowledging;
 #[cfg(feature = "default")]
 pub use client::{Client, Credentials, Delivery};
 #[cfg(feature = "default")]
-use content::Properties;
+use content::DeliveryMode;
 #[cfg(feature = "default")]
 use context::property::AMQP_USER_ID;
 #[cfg(feature = "default")]
@@ -77,36 +99,43 @@ use net::Target;
 #[cfg(feature = "default")]
 pub use presenting::Presenting;
 #[cfg(feature = "default")]
+use publisher::{Declaring, Publisher};
+#[cfg(feature = "default")]
 pub use session::{Event, Publish, Queues, Session};
 #[cfg(feature = "default")]
-use transport::error::{Result, protocol_error};
+use transport::error::Result;
 #[cfg(feature = "default")]
-use transport::listening::{Accepting, Listening};
+use transport::{Arrived, Configured, Directions, Headers, Login, Pool, Transport};
 #[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
-#[cfg(feature = "default")]
-use transport::{ArrivalIdentity, destination, pool::delivered, socket};
-#[cfg(feature = "default")]
-use transport::{Arrived, Configured, Directions, Headers, Login, Pool, Taken, Transport};
+use transport::{destination, pool::delivered, socket};
 #[cfg(feature = "default")]
 pub use wire::Frame;
 #[cfg(feature = "default")]
-use xcore::settings::Settings;
+use xcore::settings::Read;
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AmqpTransport {
     broker: String,
     exchange: String,
     routing_key: String,
     queue: String,
+    /// The technology speaking through it, as what its login presents
+    /// names it: `amqp`, or one in its own idiom over this transport.
+    technology: &'static str,
+    /// How each message a send publishes is marked: transient unless told.
+    marking: DeliveryMode,
+    /// What a connection declares before its first publish: nothing
+    /// unless told.
+    declaring: Declaring,
     /// Who it logs in as, and the secret its Location names, whose
     /// password its login presents, read at each connection.
     presenting: Presenting,
     timeout: Option<Duration>,
     /// The connections a send publishes on, each with its channel open and
-    /// in confirm mode: connected once per broker and kept.
-    publishers: Pool<Client>,
+    /// in confirm mode and what was declared on it: connected once per
+    /// broker and kept.
+    publishers: Pool<Publisher>,
     /// The connection a receive takes from, its queue declared and
     /// consumed on the first receive and kept consuming.
     consumers: Pool<Client>,
@@ -115,14 +144,23 @@ pub struct AmqpTransport {
 #[cfg(feature = "default")]
 impl AmqpTransport {
     /// Speak to the broker at `broker`: consume `queue`, publish to
-    /// `exchange` under `routing_key`.
+    /// `exchange` under `routing_key`, each message transient and nothing
+    /// declared first.
     #[must_use]
-    pub fn new(broker: impl Into<String>, exchange: &str, routing_key: &str, queue: &str) -> Self {
+    pub fn new(
+        broker: impl Into<String>,
+        exchange: impl Into<String>,
+        routing_key: impl Into<String>,
+        queue: impl Into<String>,
+    ) -> Self {
         Self {
             broker: broker.into(),
-            exchange: exchange.to_string(),
-            routing_key: routing_key.to_string(),
-            queue: queue.to_string(),
+            exchange: exchange.into(),
+            routing_key: routing_key.into(),
+            queue: queue.into(),
+            technology: "amqp",
+            marking: DeliveryMode::Transient,
+            declaring: Declaring::Nothing,
             presenting: Presenting::default(),
             timeout: None,
             publishers: Pool::new(),
@@ -137,11 +175,79 @@ impl AmqpTransport {
         self
     }
 
+    /// Log in as a Location's `settings` say: its `user` with no password,
+    /// or the broker's default guest, on its `virtual_host` or the default
+    /// one (`Presenting::configured`).
+    #[must_use]
+    pub fn logging_in_as(mut self, settings: &Read) -> Self {
+        self.presenting = Presenting::configured(settings);
+        self
+    }
+
+    /// Speak for `technology`, in its own idiom over this transport: what
+    /// its login presents names it.
+    #[must_use]
+    pub const fn speaking_for(mut self, technology: &'static str) -> Self {
+        self.technology = technology;
+        self
+    }
+
+    /// Mark each message a send publishes `marking`.
+    #[must_use]
+    pub const fn marking(mut self, marking: DeliveryMode) -> Self {
+        self.marking = marking;
+        self
+    }
+
+    /// Declare what `declaring` says on each connection before its first
+    /// publish there.
+    #[must_use]
+    pub const fn declaring(mut self, declaring: Declaring) -> Self {
+        self.declaring = declaring;
+        self
+    }
+
+    /// The broker a Location connects to.
+    #[must_use]
+    pub fn broker(&self) -> &str {
+        &self.broker
+    }
+
+    /// The queue a receive declares and consumes.
+    #[must_use]
+    pub fn queue(&self) -> &str {
+        &self.queue
+    }
+
+    /// How long a peer that stops mid-frame, or a quiet broker, is waited
+    /// on; unbounded where `None`.
+    #[must_use]
+    pub const fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// The login and virtual host as given, without the secret: what a
+    /// far end expects.
+    #[must_use]
+    pub const fn expected(&self) -> &Credentials {
+        self.presenting.expected()
+    }
+
+    /// How many connections it opened, to publish and to consume: one per
+    /// broker each while the broker keeps them, however many messages.
+    #[must_use]
+    pub fn opened(&self) -> usize {
+        self.publishers
+            .opened()
+            .saturating_add(self.consumers.opened())
+    }
+
     /// Connect to the broker.
     ///
     /// # Errors
     /// Where the Location's secret could not be presented, or the broker
-    /// refused or could not be reached.
+    /// could not be reached, refused the login, or did not speak AMQP
+    /// 0-9-1.
     pub fn connect(&self) -> Result<Client> {
         self.connect_to(&self.broker)
     }
@@ -150,7 +256,8 @@ impl AmqpTransport {
     /// now where it names one: each new connection reads it, a kept one
     /// never again.
     fn connect_to(&self, broker: &str) -> Result<Client> {
-        Client::connect(broker, &self.presenting.presented("amqp")?, self.timeout)
+        let credentials = self.presenting.presented(self.technology)?;
+        Client::connect(broker, &credentials, self.timeout)
     }
 
     /// Bind as the far end clients connect to, and report the address.
@@ -182,9 +289,49 @@ impl AmqpTransport {
         let Some(named) = Target::under(Self::SCHEMES, target) else {
             return (&self.broker, &self.exchange, target);
         };
-        let (exchange, key) = named.path().split_once('/').unwrap_or(("", named.path()));
+        let (exchange, key) = named
+            .path()
+            .split_once('/')
+            .unwrap_or_else(|| ("", named.path()));
         let key = destination::named(key).unwrap_or(&self.routing_key);
         (named.authority(), exchange, key)
+    }
+
+    /// Take what is delivered until the broker is quiet for the timeout or
+    /// closes, on the consumer the first receive declared and kept, each
+    /// delivery from where `origin` says it came: what the broker
+    /// delivered between two receives waits in the socket. A quiet queue
+    /// is an empty vector, not an error. Nothing is acknowledged here:
+    /// each delivery's [`acknowledging`] answers it on that consumer after
+    /// the receive cycle.
+    ///
+    /// # Errors
+    /// Where no consumer could be opened, or the one kept broke.
+    pub fn received(
+        &self,
+        most: usize,
+        origin: impl Fn(&Delivery) -> String,
+    ) -> Result<Vec<Arrived>> {
+        let deliveries = self.consumers.exchange(
+            self.broker.as_str(),
+            || self.connect()?.consuming(&self.queue),
+            |client| delivered(client, most, Client::next_delivery),
+        )?;
+        Ok(deliveries
+            .into_iter()
+            .map(|delivery| {
+                let origin = origin(&delivery);
+                let acknowledgement = acknowledging(&self.consumers, &self.broker, delivery.tag);
+                let user = delivery
+                    .properties
+                    .user_id
+                    .map(|user| (AMQP_USER_ID.to_string(), user));
+                Arrived::whole(origin, delivery.body, acknowledgement)
+                    .detected()
+                    .with_headers(Headers::of("amqp").text(delivery.properties.headers))
+                    .observing_all(user)
+            })
+            .collect())
     }
 }
 
@@ -208,39 +355,17 @@ impl Transport for AmqpTransport {
         transport::Waiting::Waits("the broker is drained until quiet for the timeout")
     }
 
-    /// Take what is delivered until the broker is quiet for the timeout or
-    /// closes, on the consumer the first receive declared and kept: what
-    /// the broker delivered between two receives waits in the socket. A
-    /// quiet queue is an empty vector, not an error. Nothing is
-    /// acknowledged here: each delivery's [`acknowledging`] answers it on
-    /// that consumer after the receive cycle — `basic.ack` when accepted,
-    /// `basic.reject` without requeue when refused, with requeue when the
-    /// cycle failed.
+    /// What [`AmqpTransport::received`] takes, each delivery's origin
+    /// `amqp://broker/exchange/routing.key?delivery-tag=1`, answered after
+    /// the receive cycle — `basic.ack` when accepted, `basic.reject`
+    /// without requeue when refused, with requeue when the cycle failed.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
-        let deliveries = self.consumers.exchange(
-            self.broker.as_str(),
-            || self.connect()?.consuming(&self.queue),
-            |client| delivered(client, most, Client::next_delivery),
-        )?;
-        Ok(deliveries
-            .into_iter()
-            .map(|delivery| {
-                let origin = format!(
-                    "amqp://{}/{}/{}?delivery-tag={}",
-                    self.broker, delivery.exchange, delivery.routing_key, delivery.delivery_tag
-                );
-                let acknowledgement =
-                    acknowledging(&self.consumers, &self.broker, delivery.delivery_tag);
-                let user = delivery
-                    .properties
-                    .user_id
-                    .map(|user| (AMQP_USER_ID.to_string(), user));
-                Arrived::whole(origin, delivery.body, acknowledgement)
-                    .detected()
-                    .with_headers(Headers::of("amqp").text(delivery.properties.headers))
-                    .observing_all(user)
-            })
-            .collect())
+        self.received(most, |delivery| {
+            format!(
+                "amqp://{}/{}/{}?delivery-tag={}",
+                self.broker, delivery.exchange, delivery.routing_key, delivery.tag
+            )
+        })
     }
 
     fn sending(&self) -> transport::Sending {
@@ -254,120 +379,19 @@ impl Transport for AmqpTransport {
     /// broker's deduplication plugin, recognizes a repeated publish by.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let bytes: &[u8] = &outgoing.gather()?;
-        self.publish(target, bytes, outgoing.key())
-    }
-}
-
-#[cfg(feature = "default")]
-impl AmqpTransport {
-    /// The one send: `bytes` published to `target` and confirmed, under
-    /// `key` as its message-id where there is one.
-    fn publish(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
         let (broker, exchange, routing_key) = self.resolve(target);
-        let properties = Properties::octets(false).keyed(key);
-        self.publishers.exchange(
-            broker,
-            || self.connect_to(broker),
-            |client| client.publish_confirmed(exchange, routing_key, &properties, bytes),
-        )
-    }
-}
-
-#[cfg(feature = "default")]
-impl Configured for AmqpTransport {
-    const SETTINGS: &'static Settings = declaration::SETTINGS;
-    const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
-
-    /// The exchange and routing key settings: the address names only the
-    /// broker.
-    fn own_target(_address: &str) -> &str {
-        destination::OWN
-    }
-
-    fn timeout_kept(&mut self) -> Option<&mut dyn transport::configured::TimeoutKept> {
-        Some(&mut self.timeout)
-    }
-
-    fn configured(address: &str, settings: &xcore::settings::Read) -> Result<Self> {
-        let text = |name| settings.optional_text(name).unwrap_or_default();
-        Ok(Self {
-            presenting: Presenting::configured(settings),
-            ..Self::new(
-                address,
-                text("exchange"),
-                text("routing_key"),
-                text("queue"),
-            )
-        })
-    }
-
-    /// The PLAIN login presents a user and its password.
-    const FRAMES: &'static [transport::Frame] = &[transport::Frame::Login];
-
-    /// The password the identity presents, beside the user a Party's
-    /// identity names, else its `user`, read at each connection; the
-    /// Location's own secret named without a user is refused.
-    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
-        self.presenting = self.presenting.presenting(presenting)?;
-        Ok(self)
-    }
-}
-
-#[cfg(feature = "default")]
-impl AmqpTransport {
-    /// Both ends on this machine: an ephemeral local port, the loopback
-    /// timeout, an exchange, a routing key and a queue each called `probe`.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("127.0.0.1:0", "probe", "probe", "probe").timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Accepting for AmqpTransport {
-    fn take_one(self, listener: &TcpListener) -> Result<Taken> {
-        let mut session = self.accept_one(listener)?;
-        // The confirm goes out as the publish is read; the client keeps its
-        // connection for the next.
-        let publish = session
-            .next_publish()?
-            .ok_or_else(|| protocol_error("the client closed without publishing"))?;
-        let origin = format!(
-            "amqp://{}/{}/{}",
-            session.peer(),
-            publish.exchange,
-            publish.routing_key
-        );
-        Ok(Taken::new(origin, publish.body))
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for AmqpTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "the broker delivers it: its headers say who sent it, the peer is the broker",
-        )
-    }
-
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        Ok(Box::new(Listening::new(self.clone(), self.bind()?)))
-    }
-
-    /// A client to `address`, publishing to this transport's exchange under
-    /// its routing key, confirmed before it returns.
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        Self {
-            broker: address.to_string(),
-            ..self.clone()
-        }
-        .send(&self.routing_key, payload)
+        self.publish_to(broker, exchange, routing_key, bytes, outgoing.key())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
+    use method::Requeue;
+    use transport::error::protocol_error;
+    use transport::loopback::Loopback;
     use transport::payload::{edge_payloads, sized_payloads};
     use xcore::settings::{Applies, given};
 
@@ -443,7 +467,7 @@ mod tests {
         let second = session.next_publish().expect("second").expect("one");
         assert_eq!(second.body, long, "many frames, one body");
         assert_eq!(second.queue(), "other/key.two");
-        assert!(session.next_publish().expect("closed").is_none());
+        assert_matches!(session.next_publish().expect("closed"), None);
         sender.join().expect("thread").expect("sending");
     }
 
@@ -541,17 +565,17 @@ mod tests {
             session.next_event().expect("refused"),
             Some(Event::Rejected {
                 delivery_tag: 2,
-                requeue: false
+                requeue: Requeue::Never
             })
         );
         assert_eq!(
             session.next_event().expect("failed"),
             Some(Event::Rejected {
                 delivery_tag: 3,
-                requeue: true
+                requeue: Requeue::Again
             })
         );
-        assert!(session.next_event().expect("close").is_none());
+        assert_matches!(session.next_event().expect("close"), None);
         let (one, origin) = receiver.join().expect("thread").expect("receiving");
         assert_eq!(one.bytes, b"one");
         assert!(
@@ -626,7 +650,7 @@ mod tests {
             let mut client = near.connect()?;
             let tag = client.consume("prices")?;
             let first = client.next_delivery()?.expect("first");
-            client.ack(first.delivery_tag)?;
+            client.ack(first.tag)?;
             let second = client.next_delivery()?;
             Ok::<_, transport::TransportError>((tag, first, second))
         });
@@ -645,8 +669,8 @@ mod tests {
             (first.exchange.as_str(), first.routing_key.as_str()),
             ("", "prices")
         );
-        assert_eq!(first.delivery_tag, 1);
-        assert!(second.is_none(), "the broker closed");
+        assert_eq!(first.tag, 1);
+        assert_matches!(second, None, "the broker closed");
     }
 
     #[test]
@@ -668,10 +692,9 @@ mod tests {
                 .logging_in(Login::new("guest", "wrong"))
                 .timing_out_after(Duration::from_secs(2))
                 .connect()
-                .err()
-                .expect("refused")
+                .expect_err("refused")
         });
-        let refused = far_end.accept_one(&listener).err().expect("refused");
+        let refused = far_end.accept_one(&listener).expect_err("refused");
         assert!(refused.message.contains("403"), "{refused}");
         let error = stranger.join().expect("thread");
         assert!(!error.retryable, "{error}");
@@ -688,8 +711,10 @@ mod tests {
         let mut head = wire::PROTOCOL_HEADER.to_vec();
         head.extend(
             method::connection_start_ok("guest", "wrong")
+                .expect("written")
                 .frame(0)
-                .encode(),
+                .encode()
+                .expect("framed"),
         );
         let answer = transport::unread::answered_over_unread(&address, &head, 0xCE, |stream| {
             let mut reader = std::io::BufReader::new(stream);
@@ -697,7 +722,7 @@ mod tests {
                 .and_then(|_start| wire::read_frame(&mut reader))
                 .and_then(|close| {
                     let close = close.ok_or_else(|| protocol_error("closed unanswered"))?;
-                    method::close_of(&method::Method::of(&close)?)
+                    method::close_of(&Method::of(close)?)
                 })
         });
         let (code, _) = answer.expect("the connection.close");
@@ -739,15 +764,14 @@ mod tests {
         kept.set("partner-x.amqp", Password, &format!("{drawn}-wrong"));
         let sending = near.clone();
         let sender = std::thread::spawn(move || sending.send("order.placed", b"x").err());
-        let refused = far_end.accept_one(&listener).err().expect("refused");
+        let refused = far_end.accept_one(&listener).expect_err("refused");
         assert!(refused.message.contains("403"), "{refused}");
         let wrong = sender.join().expect("thread").expect("refused");
         assert!(wrong.message.contains("403 ACCESS_REFUSED"), "{wrong}");
         assert!(!wrong.retryable, "{wrong}");
 
         kept.set("partner-x.amqp", Password, &drawn);
-        let sending = near.clone();
-        let sender = std::thread::spawn(move || sending.send("order.placed", b"right"));
+        let sender = std::thread::spawn(move || near.send("order.placed", b"right"));
         let mut session = far_end.accept_one(&listener).expect("admitted");
         assert_eq!(session.user(), "orders");
         let published = session.next_publish().expect("published").expect("one");
@@ -776,8 +800,7 @@ mod tests {
             .expect("built")
             .presenting(party)
             .expect("the Party names its user");
-        let sending = near.clone();
-        let sender = std::thread::spawn(move || sending.send("order.placed", b"party"));
+        let sender = std::thread::spawn(move || near.send("order.placed", b"party"));
         let mut session = far_end.accept_one(&listener).expect("admitted");
         assert_eq!(session.user(), "party-x-user");
         let published = session.next_publish().expect("published").expect("one");
@@ -806,6 +829,11 @@ mod tests {
             std::io::Read::read_exact(&mut stream, &mut header).expect("header");
             std::io::Write::write_all(&mut stream, b"220 mail\r\n").expect("write");
             // Stay open until the client has read the greeting and gone.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the stand-in only waits for the client to go; how it goes is not \
+                          what is tested"
+            )]
             let _ = std::io::Read::read(&mut stream, &mut header);
         });
         let Err(error) = AmqpTransport::new(address, "e", "k", "q")
@@ -825,8 +853,8 @@ mod tests {
         assert_eq!(arrived.bytes, b"published");
         assert!(arrived.origin_uri.starts_with("amqp://127.0.0.1:"));
         assert!(arrived.origin_uri.ends_with("/probe/probe"));
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(b"anything"), None);
     }
 
     #[test]

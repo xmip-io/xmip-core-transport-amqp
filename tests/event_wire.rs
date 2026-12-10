@@ -6,7 +6,7 @@
 //! How near real time it is (the owner, 2026-09-26) is held in the
 //! module's timing program, `tests/measured`.
 
-use std::fs;
+use std::assert_matches;
 use std::time::Duration;
 
 use event::Event;
@@ -14,12 +14,25 @@ use event::binding::{Carried, Mode, Rules};
 use resilience::Guard;
 use retry::Retry;
 use xcluster::delivery::forward::Forwarder;
-use xmip_core_transport_amqp::event_wire::{AmqpEventRules, EARLIER_PREFIX, PREFIX};
+use xmip_core_transport_amqp::Publish;
+use xmip_core_transport_amqp::content::DeliveryMode;
+use xmip_core_transport_amqp::event_wire::{AmqpEventRules, EARLIER_PREFIX, PREFIX, carried};
 
+// A test's own, so a helper's expect is read as a test's.
+#[cfg(test)]
 #[path = "event_wire/fixture.rs"]
 mod fixture;
 
-use fixture::{TIMEOUT, allowing, audit_at, far_end, published, read_back, subscribed, wire};
+use fixture::{TIMEOUT, allowing, audit_at, far_end, published, subscribed, wire};
+
+/// What `publish` carries, read back as the Event it was.
+#[cfg(test)]
+fn read_back(publish: Publish) -> Event {
+    let wire_event = AmqpEventRules
+        .read(&carried(publish.properties, publish.body))
+        .expect("a WireEvent");
+    wire_event.event().expect("a Xmip Event")
+}
 
 /// AMQP binding section 3.1.4, the binary-mode example, under the prefix
 /// of 1.0.2 and the one before it; matched exactly, so no other is read.
@@ -43,7 +56,7 @@ fn the_amqp_binary_example_reads_with_either_prefix() {
         let read = AmqpEventRules.read(&carried);
 
         if prefix == "cloudevents_" {
-            assert!(read.is_err(), "{prefix}");
+            assert_matches!(read, Err(_), "{prefix}");
         } else {
             assert_eq!(read.expect("a WireEvent").id, "1234-1234-1234", "{prefix}");
         }
@@ -58,7 +71,7 @@ fn a_published_event_arrives_as_the_same_event_in_either_mode() {
         let (address, told) = far_end(0);
         let mut forwarder = Forwarder::new(subscribed(&hub, &at), mode, wire(&address));
         let event = published();
-        let _ = hub.publish(event.clone());
+        assert_eq!(hub.publish(event.clone()), 1, "the subscription took it");
 
         let once = Retry::new(1, Duration::ZERO);
         let pumped = forwarder.pump(TIMEOUT, &[&once as &dyn Guard]);
@@ -70,7 +83,7 @@ fn a_published_event_arrives_as_the_same_event_in_either_mode() {
             (publish.exchange.as_str(), publish.routing_key.as_str()),
             ("xmip.events", "billing")
         );
-        assert!(publish.properties.persistent);
+        assert_eq!(publish.properties.delivery_mode, DeliveryMode::Persistent);
         let names: Vec<&str> = publish
             .properties
             .headers
@@ -81,9 +94,8 @@ fn a_published_event_arrives_as_the_same_event_in_either_mode() {
             Mode::Structured => assert!(names.is_empty(), "{names:?}"),
             Mode::Binary => assert!(names.contains(&"cloudEvents_id"), "{names:?}"),
         }
-        assert_eq!(read_back(&publish), event, "{mode:?}");
+        assert_eq!(read_back(publish), event, "{mode:?}");
     }
-    let _ = fs::remove_dir_all(&at);
 }
 
 #[test]
@@ -95,16 +107,15 @@ fn a_broker_that_refuses_is_retried_and_the_events_arrive_in_order() {
     let mut forwarder = Forwarder::new(subscription, Mode::Binary, wire(&address));
     let first = published();
     let second = published();
-    let _ = hub.publish(first.clone());
-    let _ = hub.publish(second.clone());
+    assert_eq!(hub.publish(first.clone()), 1, "the subscription took it");
+    assert_eq!(hub.publish(second.clone()), 1, "the subscription took it");
 
     let thrice = Retry::new(3, Duration::ZERO);
     let pumped = forwarder.pump(TIMEOUT, &[&thrice as &dyn Guard]);
 
     assert_eq!((pumped.carried, pumped.pending), (2, 0), "{pumped:?}");
     let arrived: Vec<Event> = (0..2)
-        .map(|_| read_back(&told.recv_timeout(TIMEOUT).expect("published").2))
+        .map(|_| read_back(told.recv_timeout(TIMEOUT).expect("published").2))
         .collect();
     assert_eq!(arrived, [first, second], "once each, in order");
-    let _ = fs::remove_dir_all(&at);
 }

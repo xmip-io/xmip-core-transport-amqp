@@ -1,7 +1,10 @@
 //! The client's side of one connection to a broker: the handshake with
 //! PLAIN, one channel, declare, publish, consume, deliver, acknowledge —
 //! and publish confirmed, where the channel is in confirm mode
-//! (`confirm.rs`) and a publish returns once the broker took it.
+//! (`confirm.rs`) and a publish returns once the broker took it. What it
+//! presents is `client/login.rs`.
+
+mod login;
 
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
@@ -9,49 +12,17 @@ use std::time::Duration;
 
 use transport::error::{Result, TransportError, classify, protocol_error};
 use transport::pool::{Pooled, alive};
-use transport::{Login, socket};
+use transport::socket;
 
+pub use self::login::Credentials;
 use crate::confirm::{self, CONFIRM_SELECT_OK, Confirmed};
-use crate::content::{self, Properties};
+use crate::content::{self, DeliveryMode, Properties};
 use crate::method::{
     self, BASIC_CONSUME_OK, BASIC_DELIVER, CHANNEL_CLOSE, CHANNEL_CLOSE_OK, CHANNEL_OPEN_OK,
     CONNECTION_CLOSE, CONNECTION_CLOSE_OK, CONNECTION_OPEN_OK, CONNECTION_START, CONNECTION_TUNE,
-    CONNECTION_TUNE_OK, Id, Method, QUEUE_DECLARE_OK,
+    CONNECTION_TUNE_OK, Id, Method, QUEUE_DECLARE_OK, Requeue,
 };
-use crate::wire::{Frame, Kind, MAX_FRAME, PROTOCOL_HEADER, len32, read_frame};
-
-/// What a Location presents when it connects, and what a [`crate::Session`]
-/// expects: the login, and the virtual host it opens.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Credentials {
-    pub login: Login,
-    pub virtual_host: String,
-}
-
-impl Credentials {
-    /// `user` and `password` on the default virtual host `/`.
-    #[must_use]
-    pub fn new(user: &str, password: &str) -> Self {
-        Self {
-            login: Login::new(user, password),
-            virtual_host: "/".to_string(),
-        }
-    }
-
-    /// The same login on `virtual_host`.
-    #[must_use]
-    pub fn on(mut self, virtual_host: &str) -> Self {
-        self.virtual_host = virtual_host.to_string();
-        self
-    }
-}
-
-impl Default for Credentials {
-    /// What a fresh broker accepts from the local machine.
-    fn default() -> Self {
-        Self::new("guest", "guest")
-    }
-}
+use crate::wire::{Frame, Kind, MAX_FRAME, PROTOCOL_HEADER, TUNED_FRAME_MAX, read_frame};
 
 /// One basic.deliver as the broker sent it: where it was published, the
 /// tag to acknowledge it by, its properties and the body.
@@ -59,12 +30,13 @@ impl Default for Credentials {
 pub struct Delivery {
     pub exchange: String,
     pub routing_key: String,
-    pub delivery_tag: u64,
+    pub tag: u64,
     pub properties: Properties,
     pub body: Vec<u8>,
 }
 
 /// One open connection with channel 1 open on it.
+#[derive(Debug)]
 pub struct Client {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -100,17 +72,17 @@ impl Client {
         client.expect(0, CONNECTION_START, "connection.start")?;
         client.say(
             0,
-            &method::connection_start_ok(&login.user, &login.password),
+            &method::connection_start_ok(&login.user, &login.password)?,
         )?;
         let tune = client.expect(0, CONNECTION_TUNE, "connection.tune")?;
         let (channel_max, proposed) = method::tune_of(&tune)?;
         let frame_max = match proposed {
-            0 => len32(MAX_FRAME),
-            other => other.min(len32(MAX_FRAME)),
+            0 => TUNED_FRAME_MAX,
+            other => other.min(TUNED_FRAME_MAX),
         };
         client.frame_max = frame_max as usize;
         client.say(0, &method::tune(CONNECTION_TUNE_OK, channel_max, frame_max))?;
-        client.say(0, &method::connection_open(&credentials.virtual_host))?;
+        client.say(0, &method::connection_open(&credentials.virtual_host)?)?;
         client.expect(0, CONNECTION_OPEN_OK, "connection.open-ok")?;
         client.say(1, &method::channel_open())?;
         client.expect(1, CHANNEL_OPEN_OK, "channel.open-ok")?;
@@ -126,34 +98,38 @@ impl Client {
     /// Declare `queue`, durable; how many messages it holds.
     ///
     /// # Errors
-    /// Where the broker refused the declaration or went away.
+    /// Where the broker refused the declaration or went away, or the queue
+    /// is named longer than a short string holds.
     pub fn declare(&mut self, queue: &str) -> Result<u32> {
-        self.say(1, &method::queue_declare(queue))?;
+        self.say(1, &method::queue_declare(queue)?)?;
         let ok = self.expect(1, QUEUE_DECLARE_OK, "queue.declare-ok")?;
         Ok(method::declare_ok_of(&ok)?.1)
     }
 
     /// Publish `body` to `exchange` under `routing_key`, with its content
-    /// header — persistent or not — and the body split at the negotiated
-    /// frame size.
+    /// header in `delivery_mode` and the body split at the negotiated frame
+    /// size.
     ///
     /// # Errors
-    /// Where the broker went away.
+    /// Where the broker went away, or a name is longer than its prefix
+    /// holds.
     pub fn publish(
         &mut self,
         exchange: &str,
         routing_key: &str,
         body: &[u8],
-        persistent: bool,
+        delivery_mode: DeliveryMode,
     ) -> Result<()> {
-        self.publish_with(exchange, routing_key, &Properties::octets(persistent), body)
+        let properties = Properties::octets(delivery_mode);
+        self.publish_with(exchange, routing_key, &properties, body)
     }
 
     /// Publish `body` to `exchange` under `routing_key` with `properties`
     /// in its content header, the body split at the negotiated frame size.
     ///
     /// # Errors
-    /// Where the broker went away.
+    /// Where the broker went away, or a name or a property is longer than
+    /// its prefix holds.
     fn publish_with(
         &mut self,
         exchange: &str,
@@ -161,18 +137,16 @@ impl Client {
         properties: &Properties,
         body: &[u8],
     ) -> Result<()> {
+        // Numbered before it goes, so a channel past its count sends nothing.
+        let numbered = self.confirming.map(confirm::next).transpose()?;
         // One write for the method, its header and its body: three would
         // each wait on the one before under Nagle's algorithm.
-        let mut frames = method::basic_publish(exchange, routing_key)
+        let mut frames = method::basic_publish(exchange, routing_key)?
             .frame(1)
-            .encode();
-        for frame in content::frames(1, properties, body, self.frame_max) {
-            frames.extend(frame.encode());
-        }
+            .encode()?;
+        content::put(&mut frames, 1, properties, body, self.frame_max)?;
         self.write(&frames)?;
-        if let Some(numbered) = self.confirming.as_mut() {
-            *numbered += 1;
-        }
+        self.confirming = numbered;
         Ok(())
     }
 
@@ -214,7 +188,8 @@ impl Client {
             match frame.kind {
                 Kind::Heartbeat => self.heartbeat()?,
                 Kind::Method => {
-                    let method = Method::of(&frame)?;
+                    let channel = frame.channel;
+                    let method = Method::of(frame)?;
                     match Confirmed::of(&method)? {
                         Some(said) if said.answers(number) && said.taken => return Ok(()),
                         Some(said) if said.answers(number) => {
@@ -223,7 +198,7 @@ impl Client {
                             ));
                         }
                         Some(_) => {}
-                        None => self.closed_by(frame.channel, &method, "a confirm")?,
+                        None => self.closed_by(channel, &method, "a confirm")?,
                     }
                 }
                 Kind::Header | Kind::Body => {}
@@ -236,9 +211,10 @@ impl Client {
     /// the broker confirmed.
     ///
     /// # Errors
-    /// Where the broker refused the consumer or went away.
+    /// Where the broker refused the consumer or went away, or the queue is
+    /// named longer than a short string holds.
     pub fn consume(&mut self, queue: &str) -> Result<String> {
-        self.say(1, &method::basic_consume(queue, ""))?;
+        self.say(1, &method::basic_consume(queue, "")?)?;
         let ok = self.expect(1, BASIC_CONSUME_OK, "basic.consume-ok")?;
         method::tag_of(&ok)
     }
@@ -269,16 +245,22 @@ impl Client {
             match frame.kind {
                 Kind::Heartbeat => self.heartbeat()?,
                 Kind::Method => {
-                    let method = Method::of(&frame)?;
+                    let channel = frame.channel;
+                    let method = Method::of(frame)?;
                     if method.is(BASIC_DELIVER) {
                         return self.delivery(&method).map(Some);
                     }
                     if method.is(CONNECTION_CLOSE) {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the broker closed: the close-ok is a courtesy, and a \
+                                      connection already gone is what the close said"
+                        )]
                         let _ = self.say(0, &Method::bare(CONNECTION_CLOSE_OK));
                         self.closed = true;
                         return Ok(None);
                     }
-                    self.closed_by(frame.channel, &method, "a delivery")?;
+                    self.closed_by(channel, &method, "a delivery")?;
                 }
                 Kind::Header | Kind::Body => {}
             }
@@ -294,11 +276,11 @@ impl Client {
     }
 
     /// basic.reject the delivery under `delivery_tag`, back onto its queue
-    /// for redelivery where `requeue` is set.
+    /// for redelivery where `requeue` says [`Requeue::Again`].
     ///
     /// # Errors
     /// Where the broker went away.
-    pub fn reject(&mut self, delivery_tag: u64, requeue: bool) -> Result<()> {
+    pub fn reject(&mut self, delivery_tag: u64, requeue: Requeue) -> Result<()> {
         self.say(1, &method::basic_reject(delivery_tag, requeue))
     }
 
@@ -311,9 +293,9 @@ impl Client {
         if self.closed {
             return Ok(());
         }
-        self.say(1, &method::close(CHANNEL_CLOSE, 200, "bye"))?;
+        self.say(1, &method::close(CHANNEL_CLOSE, 200, "bye")?)?;
         self.expect(1, CHANNEL_CLOSE_OK, "channel.close-ok")?;
-        self.say(0, &method::close(CONNECTION_CLOSE, 200, "bye"))?;
+        self.say(0, &method::close(CONNECTION_CLOSE, 200, "bye")?)?;
         self.expect(0, CONNECTION_CLOSE_OK, "connection.close-ok")?;
         Ok(())
     }
@@ -325,7 +307,7 @@ impl Client {
         Ok(Delivery {
             exchange,
             routing_key,
-            delivery_tag,
+            tag: delivery_tag,
             properties,
             body,
         })
@@ -341,11 +323,12 @@ impl Client {
             match frame.kind {
                 Kind::Heartbeat => self.heartbeat()?,
                 Kind::Method => {
-                    let method = Method::of(&frame)?;
-                    if frame.channel == channel && method.is(id) {
+                    let on = frame.channel;
+                    let method = Method::of(frame)?;
+                    if on == channel && method.is(id) {
                         return Ok(method);
                     }
-                    self.closed_by(frame.channel, &method, what)?;
+                    self.closed_by(on, &method, what)?;
                 }
                 Kind::Header | Kind::Body => {}
             }
@@ -363,6 +346,11 @@ impl Client {
             return Ok(());
         };
         let (code, text) = method::close_of(method)?;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the close is the failure told; a close-ok that cannot be written finds \
+                      the connection already gone"
+        )]
         let _ = self.say(channel, &Method::bare(reply));
         Err(protocol_error(format!(
             "the broker closed the {which} while {what} was awaited: {code} {text}"
@@ -370,11 +358,11 @@ impl Client {
     }
 
     fn heartbeat(&mut self) -> Result<()> {
-        self.write(&Frame::new(Kind::Heartbeat, 0, Vec::new()).encode())
+        self.write(&Frame::new(Kind::Heartbeat, 0, Vec::new()).encode()?)
     }
 
     fn say(&mut self, channel: u16, method: &Method) -> Result<()> {
-        self.write(&method.frame(channel).encode())
+        self.write(&method.frame(channel).encode()?)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {

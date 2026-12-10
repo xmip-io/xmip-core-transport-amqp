@@ -13,6 +13,7 @@
 use transport::{Acknowledgement, Pool, Verdict};
 
 use crate::client::Client;
+use crate::method::Requeue;
 
 /// The acknowledgement of the delivery under `delivery_tag`, received on
 /// the consumer `consumers` keeps for `broker`: `basic.ack` on
@@ -36,8 +37,8 @@ pub fn acknowledging(consumers: &Pool<Client>, broker: &str, delivery_tag: u64) 
              the broker delivers it again",
             |client| match verdict {
                 Verdict::Accepted => client.ack(delivery_tag),
-                Verdict::Refused(_) => client.reject(delivery_tag, false),
-                Verdict::Failed => client.reject(delivery_tag, true),
+                Verdict::Refused(_) => client.reject(delivery_tag, Requeue::Never),
+                Verdict::Failed => client.reject(delivery_tag, Requeue::Again),
             },
         )
     })

@@ -17,7 +17,7 @@ use crate::method::{
     self, CONNECTION_CLOSE, CONNECTION_OPEN, CONNECTION_START_OK, CONNECTION_TUNE,
     CONNECTION_TUNE_OK, Id, Method,
 };
-use crate::wire::{Kind, MAX_FRAME, PROTOCOL_HEADER, len32, read_frame};
+use crate::wire::{Kind, PROTOCOL_HEADER, TUNED_FRAME_MAX, read_frame};
 
 impl Session {
     /// Accept one client on `listener` and complete its handshake, closing
@@ -56,7 +56,7 @@ impl Session {
             socket::finish(&session.writer)?;
             return Err(protocol_error("the client did not open with AMQP 0-9-1"));
         }
-        session.say(0, &method::connection_start())?;
+        session.say(0, &method::connection_start()?)?;
         let start_ok = session.expect(0, CONNECTION_START_OK, "connection.start-ok")?;
         let (user, password) = method::login_of(&start_ok)?;
         let login = &expected.login;
@@ -66,7 +66,7 @@ impl Session {
             return session.refuse(403, "ACCESS_REFUSED - login was refused");
         }
         session.user = user;
-        session.say(0, &method::tune(CONNECTION_TUNE, 1, len32(MAX_FRAME)))?;
+        session.say(0, &method::tune(CONNECTION_TUNE, 1, TUNED_FRAME_MAX))?;
         session.expect(0, CONNECTION_TUNE_OK, "connection.tune-ok")?;
         let open = session.expect(0, CONNECTION_OPEN, "connection.open")?;
         session.virtual_host = method::virtual_host_of(&open)?;
@@ -89,7 +89,7 @@ impl Session {
     /// [`socket::finish`]: the close-ok the client answers with, and
     /// whatever it sent before it read the close, are read and dropped.
     pub(super) fn close(&mut self, code: u16, text: &str) -> Result<()> {
-        self.say(0, &method::close(CONNECTION_CLOSE, code, text))?;
+        self.say(0, &method::close(CONNECTION_CLOSE, code, text)?)?;
         socket::finish(&self.writer)
     }
 
@@ -97,7 +97,7 @@ impl Session {
     fn expect(&mut self, channel: u16, id: Id, what: &str) -> Result<Method> {
         match read_frame(&mut self.reader)? {
             Some(frame) if frame.kind == Kind::Method && frame.channel == channel => {
-                let method = Method::of(&frame)?;
+                let method = Method::of(frame)?;
                 if method.is(id) {
                     return Ok(method);
                 }

@@ -18,9 +18,9 @@ use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use net::MAX_BODY;
 use net::ceiling;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
-use crate::wire::{Amqp, AmqpWrite, Frame, Kind, read_frame, table};
+use crate::wire::{Amqp, AmqpWrite, Frame, Kind, put_frame, read_frame, table};
 
 /// The class a content header names.
 const CLASS_BASIC: u16 = 60;
@@ -49,6 +49,16 @@ const PERSISTENT: u8 = 2;
 /// What a Stream is published as: bytes.
 const OCTETS: &str = "application/octet-stream";
 
+/// How a broker keeps a message: its delivery-mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeliveryMode {
+    /// delivery-mode 1: the broker may keep it in memory only.
+    #[default]
+    Transient,
+    /// delivery-mode 2: the broker writes it to disk.
+    Persistent,
+}
+
 /// The properties of one message that Xmip writes and reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Properties {
@@ -56,8 +66,7 @@ pub struct Properties {
     /// The headers field table, each value as text: written as long
     /// strings, read from the types [`table`] reads.
     pub headers: Vec<(String, String)>,
-    /// delivery-mode 2 rather than 1.
-    pub persistent: bool,
+    pub delivery_mode: DeliveryMode,
     /// The message-id: a keyed send's deduplication key, the Journey's
     /// identifier, which a consumer or a deduplicating broker plugin
     /// recognizes a repeated publish by.
@@ -68,13 +77,13 @@ pub struct Properties {
 }
 
 impl Properties {
-    /// A Stream's: bytes, persistent or not, no headers.
+    /// A Stream's: bytes, kept as `delivery_mode` says, no headers.
     #[must_use]
-    pub fn octets(persistent: bool) -> Self {
+    pub fn octets(delivery_mode: DeliveryMode) -> Self {
         Self {
             content_type: Some(OCTETS.to_string()),
             headers: Vec::new(),
-            persistent,
+            delivery_mode,
             message_id: None,
             user_id: None,
         }
@@ -91,7 +100,11 @@ impl Properties {
 
     /// The property flags and the properties, as a content header writes
     /// them after the body size.
-    fn write(&self, out: &mut Vec<u8>) {
+    ///
+    /// # Errors
+    /// A content type or message-id longer than a short string holds, or
+    /// headers longer than a long counts.
+    fn write(&self, out: &mut Vec<u8>) -> Result<()> {
         let mut flags = HAS_DELIVERY_MODE;
         if self.content_type.is_some() {
             flags |= HAS_CONTENT_TYPE;
@@ -104,7 +117,7 @@ impl Properties {
         }
         out.u16_be(flags);
         if let Some(content_type) = &self.content_type {
-            out.short_string(content_type);
+            out.short_string(content_type)?;
         }
         if !self.headers.is_empty() {
             let entries: Vec<(&str, &str)> = self
@@ -112,16 +125,16 @@ impl Properties {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect();
-            out.string_table(&entries);
+            out.string_table(&entries)?;
         }
-        out.byte(if self.persistent {
-            PERSISTENT
-        } else {
-            TRANSIENT
+        out.byte(match self.delivery_mode {
+            DeliveryMode::Transient => TRANSIENT,
+            DeliveryMode::Persistent => PERSISTENT,
         });
         if let Some(message_id) = &self.message_id {
-            out.short_string(message_id);
+            out.short_string(message_id)?;
         }
+        Ok(())
     }
 
     /// The properties a content header carries after its body size.
@@ -137,8 +150,8 @@ impl Properties {
         if flags & HAS_HEADERS != 0 {
             properties.headers = table(cursor.long_string()?)?;
         }
-        if flags & HAS_DELIVERY_MODE != 0 {
-            properties.persistent = cursor.byte()? == PERSISTENT;
+        if flags & HAS_DELIVERY_MODE != 0 && cursor.byte()? == PERSISTENT {
+            properties.delivery_mode = DeliveryMode::Persistent;
         }
         if flags & HAS_PRIORITY != 0 {
             cursor.byte()?;
@@ -164,24 +177,48 @@ impl Properties {
     }
 }
 
-/// `body` as the frames that carry it on `channel`: a content header
-/// saying its size and its `properties`, then body frames that fit
-/// `frame_max` with their envelope.
-#[must_use]
-pub fn frames(channel: u16, properties: &Properties, body: &[u8], frame_max: usize) -> Vec<Frame> {
+/// Append the frames that carry `body` on `channel` to `out`: a content
+/// header saying its size and its `properties`, then body frames that fit
+/// `frame_max` with their envelope, each written from where the body is
+/// held.
+///
+/// # Errors
+/// A body longer than its long-long size holds, or properties longer than
+/// their prefixes hold.
+pub fn put(
+    out: &mut Vec<u8>,
+    channel: u16,
+    properties: &Properties,
+    body: &[u8],
+    frame_max: usize,
+) -> Result<()> {
     let mut header = Vec::with_capacity(40);
     header
         .u16_be(CLASS_BASIC)
         .u16_be(0)
-        .u64_be(u64::try_from(body.len()).unwrap_or(u64::MAX));
-    properties.write(&mut header);
-    let mut frames = vec![Frame::new(Kind::Header, channel, header)];
+        .u64_be(fitting(body.len(), "a body over its eight-byte size")?);
+    properties.write(&mut header)?;
+    // A frame's envelope is eight bytes; a frame size below that still
+    // carries a byte a frame, so the body always ends.
     let chunk = frame_max.saturating_sub(8).max(1);
-    frames.extend(
-        body.chunks(chunk)
-            .map(|part| Frame::new(Kind::Body, channel, part.to_vec())),
+    // The header, the body and an envelope a frame, at most one more than
+    // the whole chunks: reserved once.
+    let frames = body
+        .len()
+        .checked_div(chunk)
+        .unwrap_or_default()
+        .saturating_add(2);
+    out.reserve(
+        header
+            .len()
+            .saturating_add(body.len())
+            .saturating_add(frames.saturating_mul(8)),
     );
-    frames
+    put_frame(out, Kind::Header, channel, &header)?;
+    for part in body.chunks(chunk) {
+        put_frame(out, Kind::Body, channel, part)?;
+    }
+    Ok(())
 }
 
 /// The content that follows a publish or a deliver: the properties and
@@ -196,7 +233,9 @@ pub fn read(reader: &mut impl BufRead) -> Result<(Properties, Vec<u8>)> {
         _ => return Err(protocol_error("content without its header")),
     };
     ceiling::within(size, MAX_BODY, "Xmip reads in one body")?;
-    let mut body = Vec::with_capacity(size);
+    // The size is the peer's word: what is held grows with the body frames
+    // as they arrive, never to a size claimed before a byte of it was sent.
+    let mut body = Vec::new();
     while body.len() < size {
         match read_frame(reader)? {
             Some(frame) if frame.kind == Kind::Body => body.extend_from_slice(&frame.payload),
@@ -213,24 +252,41 @@ fn header_of(frame: &Frame) -> Result<(Properties, usize)> {
     let mut cursor = Cursor::new(&frame.payload);
     cursor.u16_be()?;
     cursor.u16_be()?;
-    let size =
-        usize::try_from(cursor.u64_be()?).map_err(|_| protocol_error("a body too long to hold"))?;
+    let size = fitting(cursor.u64_be()?, "a body past what this machine addresses")?;
     Ok((Properties::read(&mut cursor)?, size))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::method::basic_ack;
 
     fn wire(frames: &[Frame]) -> Vec<u8> {
-        frames.iter().flat_map(Frame::encode).collect()
+        frames
+            .iter()
+            .flat_map(|frame| frame.encode().expect("framed"))
+            .collect()
+    }
+
+    /// The frames [`put`] writes for `body` on channel 1, read back.
+    fn framed(properties: &Properties, body: &[u8], frame_max: usize) -> Result<Vec<Frame>> {
+        let mut out = Vec::new();
+        put(&mut out, 1, properties, body, frame_max)?;
+        let mut written = out.as_slice();
+        let mut frames = Vec::new();
+        while let Some(frame) = read_frame(&mut written)? {
+            frames.push(frame);
+        }
+        Ok(frames)
     }
 
     #[test]
     fn content_is_a_header_and_the_body_frames_it_announces() {
         let body = vec![0x2a; 1000];
-        let frames = frames(1, &Properties::octets(true), &body, 408);
+        let kept = Properties::octets(DeliveryMode::Persistent);
+        let frames = framed(&kept, &body, 408).expect("framed");
         assert_eq!(frames.len(), 4, "a header and three bodies of 400");
         assert_eq!(frames[0].kind, Kind::Header);
         assert_eq!(&frames[0].payload[..4], &[0, 60, 0, 0]);
@@ -240,11 +296,12 @@ mod tests {
         assert_eq!(*frames[0].payload.last().expect("mode"), PERSISTENT);
         assert_eq!(frames[1].payload.len(), 400);
         let (properties, taken) = read(&mut wire(&frames).as_slice()).expect("content");
-        assert_eq!((properties, taken), (Properties::octets(true), body));
-        let empty = super::frames(1, &Properties::octets(false), b"", 16);
+        assert_eq!((properties, taken), (kept, body));
+        let memory = Properties::octets(DeliveryMode::Transient);
+        let empty = framed(&memory, b"", 16).expect("framed");
         assert_eq!(empty.len(), 1, "an empty body is a header alone");
         assert_eq!(*empty[0].payload.last().expect("mode"), TRANSIENT);
-        let (_, body) = read(&mut empty[0].encode().as_slice()).expect("empty");
+        let (_, body) = read(&mut wire(&empty).as_slice()).expect("empty");
         assert_eq!(body, [] as [u8; 0]);
     }
 
@@ -259,41 +316,53 @@ mod tests {
                     "se.xmip.send.failure".to_string(),
                 ),
             ],
-            persistent: true,
+            delivery_mode: DeliveryMode::Persistent,
             message_id: Some("0b6f5a52-7c1e-4d0a-9a4e-3f1d2c8b9e70".to_string()),
             user_id: None,
         };
-        let frames = frames(1, &properties, b"{}", 4096);
+        let frames = framed(&properties, b"{}", 4096).expect("framed");
         let (taken, body) = read(&mut wire(&frames).as_slice()).expect("content");
         assert_eq!((taken, body), (properties, b"{}".to_vec()));
         let bare = Properties::default();
-        let (taken, _) =
-            read(&mut wire(&super::frames(1, &bare, b"x", 64)).as_slice()).expect("bare");
+        let sent = framed(&bare, b"x", 64).expect("framed");
+        let (taken, _) = read(&mut wire(&sent).as_slice()).expect("bare");
         assert_eq!(taken, bare, "no content type, no headers, transient");
+        let named =
+            Properties::octets(DeliveryMode::Persistent).keyed(Some("k".repeat(256).as_str()));
+        let error = framed(&named, b"x", 64).expect_err("a message-id of 256 bytes");
+        assert!(
+            error
+                .message
+                .contains("a short string over its one-byte length: 256"),
+            "{error}"
+        );
     }
 
     #[test]
     fn what_is_not_content_is_refused() {
-        let method = basic_ack(1).frame(1).encode();
-        assert!(read(&mut method.as_slice()).is_err(), "no header");
-        let cut = wire(&frames(1, &Properties::octets(true), b"abc", 16)[..1]);
-        assert!(read(&mut cut.as_slice()).is_err(), "broke off");
+        let method = wire(&[basic_ack(1).frame(1)]);
+        assert_matches!(read(&mut method.as_slice()), Err(_), "no header");
+        let kept = Properties::octets(DeliveryMode::Persistent);
+        let framed = framed(&kept, b"abc", 16).expect("framed");
+        let cut = wire(&framed[..1]);
+        assert_matches!(read(&mut cut.as_slice()), Err(_), "broke off");
         let mut huge = Vec::new();
         huge.u16_be(CLASS_BASIC)
             .u16_be(0)
             .u64_be(u64::MAX)
             .u16_be(0);
-        let bytes = Frame::new(Kind::Header, 1, huge).encode();
-        assert!(read(&mut bytes.as_slice()).is_err(), "over the limit");
+        let bytes = wire(&[Frame::new(Kind::Header, 1, huge)]);
+        assert_matches!(read(&mut bytes.as_slice()), Err(_), "over the limit");
         let mut short = Vec::new();
         short
             .u16_be(CLASS_BASIC)
             .u16_be(0)
             .u64_be(0)
             .u16_be(HAS_HEADERS);
-        let bytes = Frame::new(Kind::Header, 1, short).encode();
-        assert!(
-            read(&mut bytes.as_slice()).is_err(),
+        let bytes = wire(&[Frame::new(Kind::Header, 1, short)]);
+        assert_matches!(
+            read(&mut bytes.as_slice()),
+            Err(_),
             "headers announced, not there"
         );
     }
@@ -305,8 +374,8 @@ mod tests {
         let mut header = Vec::new();
         header.u16_be(HAS_TIMESTAMP | HAS_TYPE | HAS_USER_ID);
         header.u64_be(1_700_000_000);
-        header.short_string("order");
-        header.short_string("c1");
+        header.short_string("order").expect("type");
+        header.short_string("c1").expect("user-id");
         let properties = Properties::read(&mut Cursor::new(&header)).expect("read");
         assert_eq!(properties.user_id.as_deref(), Some("c1"));
     }

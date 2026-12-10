@@ -43,7 +43,7 @@ use xcore::Failure;
 use xcore::PartyId;
 
 use crate::client::{Client, Credentials};
-use crate::content::Properties;
+use crate::content::{DeliveryMode, Properties};
 
 /// The prefix an attribute's name carries in the headers table (1.0.2).
 pub const PREFIX: &str = "cloudEvents_";
@@ -68,27 +68,32 @@ impl Rules for AmqpEventRules {
     }
 }
 
-/// Where one Party's events are published, and the credentials presented
-/// there.
+/// Where one Party's events are published, and the login and virtual host
+/// presented there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exchange {
     /// The broker, `host:port`.
     pub broker: String,
-    /// The exchange: empty for the default one, which routes by queue name.
-    pub exchange: String,
+    /// The exchange's name: empty for the default one, which routes by
+    /// queue name.
+    pub name: String,
     pub routing_key: String,
     pub credentials: Credentials,
 }
 
 impl Exchange {
     /// `exchange` under `routing_key` on the broker at `broker`, presenting
-    /// the default credentials.
+    /// the default login.
     #[must_use]
-    pub fn new(broker: impl Into<String>, exchange: &str, routing_key: &str) -> Self {
+    pub fn new(
+        broker: impl Into<String>,
+        exchange: impl Into<String>,
+        routing_key: impl Into<String>,
+    ) -> Self {
         Self {
             broker: broker.into(),
-            exchange: exchange.to_string(),
-            routing_key: routing_key.to_string(),
+            name: exchange.into(),
+            routing_key: routing_key.into(),
             credentials: Credentials::default(),
         }
     }
@@ -102,6 +107,7 @@ impl Exchange {
 }
 
 /// The AMQP wire: each Party's exchange, and the connections kept to each.
+#[derive(Debug)]
 pub struct EventWire {
     exchanges: BTreeMap<PartyId, Exchange>,
     timeout: Option<Duration>,
@@ -156,12 +162,7 @@ impl Wire for EventWire {
                 &party,
                 || Client::connect(&to.broker, &to.credentials, self.timeout),
                 |client| {
-                    client.publish_confirmed(
-                        &to.exchange,
-                        &to.routing_key,
-                        &properties,
-                        &carried.body,
-                    )
+                    client.publish_confirmed(&to.name, &to.routing_key, &properties, &carried.body)
                 },
             )
             .map_err(Failure::from)
@@ -175,20 +176,21 @@ pub fn properties(carried: &Carried) -> Properties {
     Properties {
         content_type: carried.content_type.clone(),
         headers: carried.headers.clone(),
-        persistent: true,
+        delivery_mode: DeliveryMode::Persistent,
         message_id: None,
         user_id: None,
     }
 }
 
 /// What a message with `properties` and `body` carries, for
-/// [`AmqpEventRules`] to read a `WireEvent` from.
+/// [`AmqpEventRules`] to read a `WireEvent` from. Both are taken: the
+/// content type, the headers and the body become the event's.
 #[must_use]
-pub fn carried(properties: &Properties, body: &[u8]) -> Carried {
+pub fn carried(properties: Properties, body: Vec<u8>) -> Carried {
     Carried {
-        content_type: properties.content_type.clone(),
-        headers: properties.headers.clone(),
-        body: body.to_vec(),
+        content_type: properties.content_type,
+        headers: properties.headers,
+        body,
     }
 }
 
@@ -204,8 +206,8 @@ mod tests {
             body: b"{}".to_vec(),
         };
         let properties = properties(&carried);
-        assert!(properties.persistent);
-        assert_eq!(super::carried(&properties, b"{}"), carried);
+        assert_eq!(properties.delivery_mode, DeliveryMode::Persistent);
+        assert_eq!(super::carried(properties, b"{}".to_vec()), carried);
     }
 
     #[test]

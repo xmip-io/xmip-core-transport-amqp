@@ -10,13 +10,24 @@
 //! event capability's wire promises (ADR-0065 clause 3).
 
 use codec::writer::ByteWriter;
-use transport::error::Result;
+use transport::error::{Result, TransportError};
 
 use crate::method::{BASIC_ACK, Id, Method};
 
 pub const CONFIRM_SELECT: Id = (85, 10);
 pub const CONFIRM_SELECT_OK: Id = (85, 11);
 const BASIC_NACK: Id = (60, 120);
+
+/// The number after `number`, as a channel numbers its confirmed publishes
+/// and its deliveries, from one.
+///
+/// # Errors
+/// Past what a long-long counts, which no channel reaches.
+pub(crate) fn next(number: u64) -> Result<u64> {
+    number
+        .checked_add(1)
+        .ok_or_else(|| TransportError::permanent("the channel has numbered all a long-long holds"))
+}
 
 /// confirm.select, waiting for its select-ok.
 #[must_use]
@@ -74,6 +85,8 @@ impl Confirmed {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::method::basic_ack;
 
@@ -92,9 +105,11 @@ mod tests {
             .expect("an ack");
         assert!(all.answers(5) && all.answers(9) && !all.answers(10));
         assert_eq!(Confirmed::of(&select()).expect("read"), None);
-        assert!(
-            Confirmed::of(&Method::bare(BASIC_NACK)).is_err(),
+        assert_matches!(
+            Confirmed::of(&Method::bare(BASIC_NACK)),
+            Err(_),
             "cut short"
         );
+        assert_matches!(next(u64::MAX), Err(_), "past a long-long");
     }
 }

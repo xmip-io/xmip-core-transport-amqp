@@ -15,6 +15,7 @@
 //! [`Session::nacking`], which is how a far end shows a publisher a broker
 //! that could not take a message, and the publisher's retry.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -22,12 +23,12 @@ use std::net::{SocketAddr, TcpStream};
 use transport::error::{Result, classify, protocol_error};
 
 use crate::confirm::{self, CONFIRM_SELECT};
-use crate::content::{self, Properties};
+use crate::content::{self, DeliveryMode, Properties};
 use crate::method::{
     self, BASIC_ACK, BASIC_CONSUME, BASIC_PUBLISH, BASIC_REJECT, CHANNEL_CLOSE, CHANNEL_CLOSE_OK,
-    CHANNEL_OPEN, CONNECTION_CLOSE, CONNECTION_CLOSE_OK, Method, QUEUE_DECLARE,
+    CHANNEL_OPEN, CONNECTION_CLOSE, CONNECTION_CLOSE_OK, Method, QUEUE_DECLARE, Requeue,
 };
-use crate::wire::{Frame, Kind, MAX_FRAME, len32, read_frame};
+use crate::wire::{Frame, Kind, MAX_FRAME, read_frame};
 
 mod opening;
 
@@ -42,13 +43,13 @@ pub struct Publish {
 
 impl Publish {
     /// The queue a session keeps it under: the routing key through the
-    /// default exchange, `exchange/routing-key` through any other.
+    /// default exchange, lent, `exchange/routing-key` through any other.
     #[must_use]
-    pub fn queue(&self) -> String {
+    pub fn queue(&self) -> Cow<'_, str> {
         if self.exchange.is_empty() {
-            self.routing_key.clone()
+            Cow::Borrowed(&self.routing_key)
         } else {
-            format!("{}/{}", self.exchange, self.routing_key)
+            Cow::Owned(format!("{}/{}", self.exchange, self.routing_key))
         }
     }
 }
@@ -65,19 +66,21 @@ pub enum Event {
     /// The client acknowledged this delivery tag.
     Acked(u64),
     /// The client rejected this delivery tag, and asked it requeued or not.
-    Rejected { delivery_tag: u64, requeue: bool },
+    Rejected { delivery_tag: u64, requeue: Requeue },
 }
 
 /// What the session holds: messages per queue, not yet delivered.
 pub type Queues = BTreeMap<String, Vec<Vec<u8>>>;
 
 /// The one consumer a session serves: its tag, queue and channel.
+#[derive(Debug)]
 struct Consumer {
     tag: String,
     queue: String,
     channel: u16,
 }
 
+#[derive(Debug)]
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -163,17 +166,17 @@ impl Session {
             let Some(frame) = read_frame(&mut self.reader)? else {
                 return Ok(None);
             };
+            let channel = frame.channel;
             let method = match frame.kind {
-                Kind::Method => Method::of(&frame)?,
+                Kind::Method => Method::of(frame)?,
                 Kind::Heartbeat => {
-                    self.write(&Frame::new(Kind::Heartbeat, 0, Vec::new()).encode())?;
+                    self.write(&Frame::new(Kind::Heartbeat, 0, Vec::new()).encode()?)?;
                     continue;
                 }
                 Kind::Header | Kind::Body => {
                     return Err(protocol_error("content with no publish before it"));
                 }
             };
-            let channel = frame.channel;
             let event = match method.id {
                 CHANNEL_OPEN => {
                     self.say(channel, &method::channel_open_ok())?;
@@ -186,8 +189,11 @@ impl Session {
                 }
                 QUEUE_DECLARE => {
                     let queue = method::queue_of(&method)?;
+                    // The message count is a long: past what it holds, it
+                    // says the most it can, a ceiling.
                     let held = self.queues.get(&queue).map_or(0, Vec::len);
-                    self.say(channel, &method::queue_declare_ok(&queue, len32(held)))?;
+                    let held = u32::try_from(held).unwrap_or(u32::MAX);
+                    self.say(channel, &method::queue_declare_ok(&queue, held)?)?;
                     Event::Declared(queue)
                 }
                 BASIC_CONSUME => {
@@ -197,7 +203,7 @@ impl Session {
                     } else {
                         tag
                     };
-                    self.say(channel, &method::basic_consume_ok(&tag))?;
+                    self.say(channel, &method::basic_consume_ok(&tag)?)?;
                     self.consumer = Some(Consumer {
                         tag,
                         queue: queue.clone(),
@@ -253,13 +259,13 @@ impl Session {
     /// In confirm mode, answer the publish just read: `basic.nack` while
     /// nacking, and whether it was taken; outside it, taken.
     fn confirmed(&mut self, channel: u16) -> Result<bool> {
-        let Some(numbered) = self.confirming.as_mut() else {
+        let Some(numbered) = self.confirming else {
             return Ok(true);
         };
-        *numbered += 1;
-        let number = *numbered;
-        if self.nacking > 0 {
-            self.nacking -= 1;
+        let number = confirm::next(numbered)?;
+        self.confirming = Some(number);
+        if let Some(left) = self.nacking.checked_sub(1) {
+            self.nacking = left;
             self.say(channel, &confirm::basic_nack(number))?;
             return Ok(false);
         }
@@ -272,13 +278,13 @@ impl Session {
     /// queue for when it does.
     ///
     /// # Errors
-    /// Where the client went away.
+    /// Where the client went away, or the queue or the consumer's tag is
+    /// longer than a short string holds.
     pub fn deliver(&mut self, queue: &str, body: &[u8]) -> Result<()> {
-        let Some((tag, channel)) = self
+        let Some(consumer) = self
             .consumer
             .as_ref()
             .filter(|consumer| consumer.queue == queue)
-            .map(|consumer| (consumer.tag.clone(), consumer.channel))
         else {
             self.queues
                 .entry(queue.to_string())
@@ -286,17 +292,18 @@ impl Session {
                 .push(body.to_vec());
             return Ok(());
         };
-        self.delivery_tag += 1;
-        let deliver = method::basic_deliver(&tag, self.delivery_tag, "", queue);
-        self.say(channel, &deliver)?;
-        for frame in content::frames(channel, &Properties::octets(true), body, MAX_FRAME) {
-            self.write(&frame.encode())?;
-        }
-        Ok(())
+        let channel = consumer.channel;
+        self.delivery_tag = confirm::next(self.delivery_tag)?;
+        let deliver = method::basic_deliver(&consumer.tag, self.delivery_tag, "", queue)?;
+        let properties = Properties::octets(DeliveryMode::Persistent);
+        // The deliver, its header and its body in one write.
+        let mut frames = deliver.frame(channel).encode()?;
+        content::put(&mut frames, channel, &properties, body, MAX_FRAME)?;
+        self.write(&frames)
     }
 
     fn say(&mut self, channel: u16, method: &Method) -> Result<()> {
-        self.write(&method.frame(channel).encode())
+        self.write(&method.frame(channel).encode()?)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
