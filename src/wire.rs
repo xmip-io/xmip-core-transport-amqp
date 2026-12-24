@@ -266,6 +266,31 @@ fn text(bytes: &[u8]) -> Result<String> {
 /// # Errors
 /// Where the table ends mid-value.
 pub fn table(bytes: &[u8]) -> Result<Vec<(String, String)>> {
+    ceiling::within(bytes.len(), MAX_FRAME, "AMQP field table")?;
+    let mut remaining = MAX_FRAME;
+    nested(bytes, 16, &mut remaining)
+}
+
+// Charge both the entries and the bytes produced by Debug escaping. Checking
+// after format! would already have allocated the entire nested representation.
+struct Limited<'a> {
+    text: String,
+    remaining: &'a mut usize,
+}
+
+impl std::fmt::Write for Limited<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        *self.remaining = self
+            .remaining
+            .checked_sub(text.len())
+            .ok_or(std::fmt::Error)?;
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
+fn nested(bytes: &[u8], depth: usize, remaining: &mut usize) -> Result<Vec<(String, String)>> {
+    use std::fmt::Write as _;
     let mut cursor = Cursor::new(bytes);
     let mut pairs = Vec::new();
     while !cursor.is_empty() {
@@ -274,10 +299,28 @@ pub fn table(bytes: &[u8]) -> Result<Vec<(String, String)>> {
             b'S' => text(cursor.long_string()?)?,
             b'I' => cursor.i32_be()?.to_string(),
             b't' => (cursor.byte()? != 0).to_string(),
-            b'F' => format!("{:?}", table(cursor.long_string()?)?),
+            b'F' => {
+                let next = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| protocol_error("AMQP table nested too deeply"))?;
+                let child = nested(cursor.long_string()?, next, remaining)?;
+                let mut out = Limited {
+                    text: String::new(),
+                    remaining,
+                };
+                write!(out, "{child:?}")
+                    .map_err(|_| protocol_error("AMQP table exceeds decoded budget"))?;
+                out.text
+            }
             b'V' => String::new(),
             _ => break,
         };
+        let charge = size_of::<(String, String)>()
+            .saturating_add(key.len())
+            .saturating_add(value.len());
+        *remaining = remaining
+            .checked_sub(charge)
+            .ok_or_else(|| protocol_error("AMQP table exceeds decoded budget"))?;
         pairs.push((key, value));
     }
     Ok(pairs)
@@ -392,6 +435,20 @@ mod tests {
             .short_string("nothing")?
             .byte(b'V');
         Ok(out)
+    }
+
+    #[test]
+    fn nested_fields_respect_both_limits() {
+        let bytes = broker_table().expect("table");
+        assert!(nested(&bytes, 0, &mut 4096).is_err());
+        assert!(nested(&bytes, 16, &mut 1).is_err());
+        let mut budget = 1;
+        let mut out = Limited {
+            text: String::new(),
+            remaining: &mut budget,
+        };
+        assert!(std::fmt::Write::write_str(&mut out, "ab").is_err());
+        assert_eq!(out.text, "");
     }
 
     #[test]
