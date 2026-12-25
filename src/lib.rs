@@ -327,6 +327,16 @@ impl AmqpTransport {
                     .user_id
                     .map(|user| (AMQP_USER_ID.to_string(), user));
                 Arrived::whole(origin, delivery.body, acknowledgement)
+                    .with_record(&[
+                        "amqp",
+                        &self.broker,
+                        &self.queue,
+                        delivery
+                            .properties
+                            .message_id
+                            .as_deref()
+                            .unwrap_or_default(),
+                    ])
                     .detected()
                     .with_headers(Headers::of("amqp").text(delivery.properties.headers))
                     .observing_all(user)
