@@ -296,7 +296,15 @@ fn nested(bytes: &[u8], depth: usize, remaining: &mut usize) -> Result<Vec<(Stri
     while !cursor.is_empty() {
         let key = cursor.short_string()?;
         let value = match cursor.byte()? {
-            b'S' => text(cursor.long_string()?)?,
+            // Long strings may hold arbitrary octets. Only textual fields
+            // can be promoted as text; keep the rest of the table readable.
+            b'S' | b'x' => {
+                let bytes = cursor.long_string()?;
+                let Ok(value) = str::from_utf8(bytes) else {
+                    continue;
+                };
+                value.to_owned()
+            }
             b'I' => cursor.i32_be()?.to_string(),
             b't' => (cursor.byte()? != 0).to_string(),
             b'F' => {
@@ -449,6 +457,15 @@ mod tests {
         };
         assert!(std::fmt::Write::write_str(&mut out, "ab").is_err());
         assert_eq!(out.text, "");
+    }
+
+    #[test]
+    fn a_binary_field_does_not_hide_later_text() {
+        let bytes = b"\x01xS\x00\x00\x00\x01\xff\x01yt\x01";
+        assert_eq!(
+            table(bytes).expect("fields"),
+            [("y".to_string(), "true".to_string())]
+        );
     }
 
     #[test]

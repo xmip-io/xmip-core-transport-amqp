@@ -315,7 +315,7 @@ impl AmqpTransport {
         let deliveries = self.consumers.exchange(
             self.broker.as_str(),
             || self.connect()?.consuming(&self.queue),
-            |client| delivered(client, most, Client::next_delivery),
+            |client| delivered(client, most.min(1), Client::next_delivery),
         )?;
         Ok(deliveries
             .into_iter()
@@ -542,7 +542,11 @@ mod tests {
         let receiver = std::thread::spawn(move || {
             let near = AmqpTransport::new(address, "orders", "order.placed", "orders.in")
                 .timing_out_after(Duration::from_secs(2));
-            let mut arrived = near.receive()?.into_iter();
+            let mut batch = Vec::new();
+            for _ in 0..3 {
+                batch.extend(near.receive()?);
+            }
+            let mut arrived = batch.into_iter();
             let one = arrived.next().expect("one");
             assert!(one.defers());
             let one = one.taken()?;
