@@ -338,7 +338,14 @@ impl AmqpTransport {
                             .unwrap_or_default(),
                     ])
                     .detected()
-                    .with_headers(Headers::of("amqp").text(delivery.properties.headers))
+                    .with_headers(
+                        Headers::of("amqp").text(delivery.properties.headers).text(
+                            delivery
+                                .properties
+                                .content_type
+                                .map(|value| ("content-type", value)),
+                        ),
+                    )
                     .observing_all(user)
             })
             .collect())
