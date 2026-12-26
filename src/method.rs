@@ -18,6 +18,7 @@ mod basic;
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
+use transport::Zeroizing;
 use transport::error::{Result, protocol_error};
 
 pub use self::basic::{
@@ -143,10 +144,18 @@ pub fn connection_start() -> Result<Method> {
 /// # Errors
 /// A response longer than a long string holds.
 pub fn connection_start_ok(user: &str, password: &str) -> Result<Method> {
+    // Written once into a buffer of its length, wiped as it is dropped.
+    let mut plain = Zeroizing::new(String::with_capacity(
+        user.len().saturating_add(password.len()).saturating_add(2),
+    ));
+    for part in [user, password] {
+        plain.push('\0');
+        plain.push_str(part);
+    }
     let mut out = Vec::new();
     out.string_table(&[("product", "xmip")])?
         .short_string("PLAIN")?
-        .long_string(format!("\0{user}\0{password}").as_bytes())?
+        .long_string(plain.as_bytes())?
         .short_string("en_US")?;
     Ok(Method::new(CONNECTION_START_OK, out))
 }
@@ -156,7 +165,7 @@ pub fn connection_start_ok(user: &str, password: &str) -> Result<Method> {
 ///
 /// # Errors
 /// Arguments that end early, or a mechanism other than PLAIN.
-pub fn login_of(method: &Method) -> Result<(String, String)> {
+pub fn login_of(method: &Method) -> Result<(String, Zeroizing<String>)> {
     let mut cursor = method.cursor();
     cursor.skip_table()?;
     let mechanism = cursor.short_string()?;
@@ -165,10 +174,10 @@ pub fn login_of(method: &Method) -> Result<(String, String)> {
             "a mechanism not spoken here: {mechanism}"
         )));
     }
-    let text = String::from_utf8_lossy(cursor.long_string()?);
+    let text = Zeroizing::new(String::from_utf8_lossy(cursor.long_string()?).into_owned());
     let mut parts = text.split('\0').skip(1);
     let user = parts.next().unwrap_or_default().to_string();
-    let password = parts.next().unwrap_or_default().to_string();
+    let password = Zeroizing::new(parts.next().unwrap_or_default().to_string());
     Ok((user, password))
 }
 
@@ -321,7 +330,7 @@ mod tests {
         let start_ok = back(connection_start_ok("xmip", "secret"));
         assert_eq!(
             login_of(&start_ok).expect("login"),
-            ("xmip".to_string(), "secret".to_string())
+            ("xmip".to_string(), Zeroizing::new("secret".to_string()))
         );
         let tuned = back(Ok(tune(CONNECTION_TUNE, 1, 4096)));
         assert!(tuned.is(CONNECTION_TUNE));
