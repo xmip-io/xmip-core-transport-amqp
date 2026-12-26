@@ -281,6 +281,20 @@ impl Session {
     /// Where the client went away, or the queue or the consumer's tag is
     /// longer than a short string holds.
     pub fn deliver(&mut self, queue: &str, body: &[u8]) -> Result<()> {
+        self.deliver_under(queue, body, None)
+    }
+
+    /// [`Session::deliver`] with the message-id its publisher gave it. A
+    /// queued one waits without it.
+    ///
+    /// # Errors
+    /// As [`Session::deliver`].
+    pub fn deliver_under(
+        &mut self,
+        queue: &str,
+        body: &[u8],
+        message_id: Option<&str>,
+    ) -> Result<()> {
         let Some(consumer) = self
             .consumer
             .as_ref()
@@ -295,7 +309,7 @@ impl Session {
         let channel = consumer.channel;
         self.delivery_tag = confirm::next(self.delivery_tag)?;
         let deliver = method::basic_deliver(&consumer.tag, self.delivery_tag, "", queue)?;
-        let properties = Properties::octets(DeliveryMode::Persistent);
+        let properties = Properties::octets(DeliveryMode::Persistent).keyed(message_id);
         // The deliver, its header and its body in one write.
         let mut frames = deliver.frame(channel).encode()?;
         content::put(&mut frames, channel, &properties, body, MAX_FRAME)?;

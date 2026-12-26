@@ -20,6 +20,8 @@ A delivery is acknowledged after the runtime's whole receive cycle, never on its
 
 A delivery tag names a delivery on one channel only, so where the broker closed that consumer meanwhile no other is opened: the broker requeued every delivery that consumer had not answered, and delivers it again. An answer is one method frame on the kept connection; the broker sends nothing back for it. `Session` reports a reject as `Event::Rejected`. The `rabbitmq` technology acknowledges with the same function.
 
+A node that dies after its Ledger has the Message and before the broker has its answer is delivered it again, so a receive is at least once: the message-id is the publisher's choice, not the broker's, and is no record of what was received (`Arrived::with_record`). Until 2026-12-25 it was, and a second message under an id already seen was acknowledged and lost.
+
 ## Properties, publisher confirms, and the event capability's wire events
 
 A content header carries the basic class's properties (`content::Properties`): content-type, the headers field table, delivery-mode and message-id are written by a publish and read off a publish or a delivery (`Publish::properties`, `Delivery::properties`); user-id is read, never written. The other properties are skipped when read. A publish goes out as one write: method, header and body frames together.
