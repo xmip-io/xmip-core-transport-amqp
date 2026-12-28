@@ -39,7 +39,7 @@ xcore = { workspace = true }
 [features]
 # The code and its declaration: the transport guide's "The declaration",
 # module/core/capability/transport/doc/adding-a-transport.md.
-default = ["declaration", "dep:context", "dep:codec", "dep:event", "dep:net"]
+default = ["declaration", "transport/tls", "dep:context", "dep:codec", "dep:event", "dep:net"]
 # The declaration alone, with `presenting`'s `user` and `virtual_host`.
 declaration = []
 

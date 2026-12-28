@@ -44,6 +44,9 @@ pub const SETTINGS: &Settings = &Settings {
             applies: Applies::Both,
         },
         presenting::USER,
+        transport::PERSISTENT,
+        transport::TLS,
+        transport::TLS_NAME,
         transport::configured::timeout(
             Applies::Both,
             None,

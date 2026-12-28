@@ -29,7 +29,7 @@ impl Configured for AmqpTransport {
             text("routing_key"),
             text("queue"),
         );
-        Ok(amqp.logging_in_as(settings))
+        Ok(amqp.marked_by(settings).logging_in_as(settings))
     }
 
     /// The PLAIN login presents a user and its password.

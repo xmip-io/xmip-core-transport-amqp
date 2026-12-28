@@ -2,13 +2,13 @@
 
 AMQP 0-9-1 (Advanced Message Queuing Protocol) transport, the protocol of RabbitMQ and its kin on port 5672: one `basic.publish` or `basic.deliver` is one Stream, the exchange and routing key kept beside it. A Receive Location declares its queue and consumes it; a Send Location publishes to an exchange under a routing key. `Session`, one client's worth of broker on one channel, is the far end the tests and the System Tests stand up; no Location accepts clients itself. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-This is the one AMQP 0-9-1 in the estate: `wire` (the frame, and AMQP's own value encodings — short string, long string, field table — as the `Amqp` and `AmqpWrite` traits over [xmip-core-library-codec](https://github.com/xmip-io/xmip-core-library-codec)'s byte cursor and writer), `method`, `content` (the header and body frames), `client`, `session` (the far end a test or the System Tests stand up in place of a broker), `publisher` (the connection a send publishes on) and `presenting` (who a Location logs in as). [xmip-core-transport-rabbitmq](https://github.com/xmip-io/xmip-core-transport-rabbitmq) carries no transport of its own: its `RabbitMqTransport` is one `AmqpTransport` in RabbitMQ's idiom (since 2026-12-10) — it speaks for `rabbitmq` (`AmqpTransport::speaking_for`), marks every message persistent (`AmqpTransport::marking`), declares the queue it publishes to through the default exchange before a connection's first publish there (`AmqpTransport::declaring`, `publisher::Declaring::Queue`), and keeps its own targets and origin URIs around `AmqpTransport::publish_to`, `AmqpTransport::received` and `AmqpTransport::taken`.
+This is the one AMQP 0-9-1 in the estate: `wire` (the frame, and AMQP's own value encodings — short string, long string, field table — as the `Amqp` and `AmqpWrite` traits over [xmip-core-library-codec](https://github.com/xmip-io/xmip-core-library-codec)'s byte cursor and writer), `method`, `content` (the header and body frames), `client`, `session` (the far end a test or the System Tests stand up in place of a broker), `publisher` (the connection a send publishes on) and `presenting` (who a Location logs in as). [xmip-core-transport-rabbitmq](https://github.com/xmip-io/xmip-core-transport-rabbitmq) carries no transport of its own: its `RabbitMqTransport` is one `AmqpTransport` in RabbitMQ's idiom (since 2026-12-10) — it speaks for `rabbitmq` (`AmqpTransport::speaking_for`), declares the queue it publishes to through the default exchange before a connection's first publish there (`AmqpTransport::declaring`, `publisher::Declaring::Queue`), and keeps its own targets and origin URIs around `AmqpTransport::publish_to`, `AmqpTransport::received` and `AmqpTransport::taken`.
 
 ## Sending and receiving
 
 A Send Location publishes on a connection kept per broker (`transport::Pool`), its channel in confirm mode, and a publish returns once the broker confirms it. It publishes through the exchange and under the routing key its `exchange` and `routing_key` settings name, on the broker its address names (`Configured::own_target` is `transport::destination::OWN`, read through `transport::destination::named`). A target naming another still wins: `order.cancelled`, or `amqp://host:5672/orders/order.cancelled` (ADR-0064, amendment 2026-11-10).
 
-A Receive Location declares and consumes its queue once, on its first receive, and the consumer stays attached between receives; each receive takes what came until the broker is quiet for the timeout (`Client::consuming`, `Client::next_delivery`, `transport::pool::delivered`). A consumer the broker closed is replaced. A delivery's user-id, which the broker validated against the publisher's login, travels to the identity gates under `context::property::AMQP_USER_ID`.
+A Receive Location declares and consumes its queue once, on its first receive, and the consumer stays attached between receives; each receive hands on one delivery, at once where it has come, and waits only where none has: for the timeout where one is set, and until the node stops where none is (`Client::consuming`, `Client::next_delivery`, `transport::Pool::delivered`). A consumer the broker closed is replaced. A delivery's user-id, which the broker validated against the publisher's login, travels to the identity gates under `context::property::AMQP_USER_ID`.
 
 ## Acknowledgement
 
@@ -38,9 +38,9 @@ A keyed send (`Outgoing::key`) carries the Journey's identifier as the message-i
 
 ## Security
 
-- **The wire.** No TLS (Transport Layer Security): a receive and a send are both in the clear.
+- **The wire.** Where `tls` is on, the connection Xmip makes is in Xmip's own TLS (Transport Layer Security, `xmip-core-library-tls`) from its first byte, the server's certificate checked against the system's trust store for `tls_name`, or the address's host, before the login is said. It is in the clear when `tls` is left out, and so is a loopback's far end, `Session`.
 - **What it presents.** A PLAIN login, on a send and on a receive alike (`Configured::FRAMES`, `Login`): a user and a password, with the virtual host, kept in `presenting::Presenting`, which the `rabbitmq` technology keeps its own in too. Its password is the Location's own `secret` as held, beside the `user` setting, or else a Party's `password` identity (ADR-0019 clause 3), the login then the identity's user and the password as [xmip-core-authenticate-password](https://github.com/xmip-io/xmip-core-authenticate-password)'s presenter says it (`transport::presenting::logged_in`). The service links that presenter wherever it links amqp or rabbitmq (ADR-0019, amendment 2026-12-05). It is read as each connection opens, never per Message on a kept one (ADR-0019, amendment 2026-11-25). A Location naming no secret presents its `user` with an empty password; one naming no `user` logs in as the broker's default guest; one naming its own secret and no `user` is refused as the node starts. The far end `Session` admits only the login it is given, closing with 403 `ACCESS_REFUSED`.
-- **Not spoken yet.** TLS, so the PLAIN password crosses the wire in the clear (open problem 278).
+- **Not spoken yet.** The SASL (Simple Authentication and Security Layer) mechanism `EXTERNAL`, by which a client's certificate logs it in (open problem 278).
 
 ## The declaration
 
@@ -53,6 +53,9 @@ A keyed send (`Outgoing::key`) carries the Journey's identifier as the message-i
 | `routing_key` | send | optional | the routing key where a target names none |
 | `virtual_host` | both | optional | the broker's virtual host; its default when left out |
 | `user` | both | optional | the user the PLAIN login presents; guest when left out |
+| `persistent` | send | on | the broker keeps each message on storage through its restart (delivery mode 2); off, a restart loses what no consumer took |
+| `tls` | both | off | connect in Xmip's TLS, the server's certificate checked against the system's trust store before anything is presented |
+| `tls_name` | both | optional | the name the server's certificate is checked for; the address's host when left out |
 | `timeout` | both | optional | how long a stalled peer or a quiet broker is waited on |
 
 ## Not built yet

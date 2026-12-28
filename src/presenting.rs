@@ -113,17 +113,17 @@ impl Presenting {
         &self.credentials
     }
 
-    /// The credentials `technology` presents now, the password the
+    /// The credentials `technology` presents now on `channel`, the password the
     /// Location's secret holds read where it names one.
     ///
     /// # Errors
     /// Where the secret is not set, is no password, or could not be read.
-    pub fn presented(&self, technology: &str) -> Result<Credentials> {
+    pub fn presented(&self, technology: &str, channel: transport::Channel) -> Result<Credentials> {
         Ok(Credentials {
             login: transport::presenting::logged_in(
                 &self.credentials.login,
                 self.identity.as_ref(),
-                &transport::Channel::clear(),
+                &channel,
                 technology,
             )?,
             virtual_host: self.credentials.virtual_host.clone(),

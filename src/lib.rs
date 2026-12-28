@@ -28,14 +28,15 @@
 //! and `session` the two ends, [`publisher`] the connection a send
 //! publishes on, and [`presenting`] who a Location logs in as, the
 //! password the secret it names holds, read as it connects. Publisher
-//! confirms are `confirm`'s, since 2026-09-26. Transactions, TLS and AMQP
-//! 1.0 — a different protocol under the same name — are the next layers.
+//! confirms are `confirm`'s. The connection is in TLS where the Location asks
+//! (`transport::connected`). Transactions and AMQP 1.0 — a different protocol
+//! under the same name — are the next layers.
 //!
 //! The `rabbitmq` technology is an [`AmqpTransport`] in its own idiom, not
 //! a second transport (since 2026-12-10): its queue published to through
 //! the default exchange under the queue's own name, declared durable
 //! before a connection's first publish to it ([`publisher::Declaring`]),
-//! every message persistent ([`AmqpTransport::marking`]); its own target,
+//! its own target,
 //! origin URIs and words around [`AmqpTransport::publish_to`],
 //! [`AmqpTransport::received`] and [`AmqpTransport::taken`].
 //!
@@ -70,6 +71,8 @@ pub mod event_wire;
 mod loopback;
 #[cfg(feature = "default")]
 pub mod method;
+#[cfg(feature = "default")]
+mod opening;
 #[cfg(feature = "declaration")]
 pub mod presenting;
 #[cfg(feature = "default")]
@@ -79,8 +82,6 @@ pub mod session;
 #[cfg(feature = "default")]
 pub mod wire;
 
-#[cfg(feature = "default")]
-use std::net::TcpListener;
 #[cfg(feature = "default")]
 use std::time::Duration;
 
@@ -103,11 +104,15 @@ use publisher::{Declaring, Publisher};
 #[cfg(feature = "default")]
 pub use session::{Event, Publish, Queues, Session};
 #[cfg(feature = "default")]
+use transport::configured::client_tls;
+#[cfg(feature = "default")]
+use transport::connected::ClientSettings;
+#[cfg(feature = "default")]
+use transport::destination;
+#[cfg(feature = "default")]
 use transport::error::Result;
 #[cfg(feature = "default")]
 use transport::{Arrived, Configured, Directions, Headers, Login, Pool, Transport};
-#[cfg(feature = "default")]
-use transport::{destination, pool::delivered, socket};
 #[cfg(feature = "default")]
 pub use wire::Frame;
 #[cfg(feature = "default")]
@@ -123,7 +128,7 @@ pub struct AmqpTransport {
     /// The technology speaking through it, as what its login presents
     /// names it: `amqp`, or one in its own idiom over this transport.
     technology: &'static str,
-    /// How each message a send publishes is marked: transient unless told.
+    /// How each message a send publishes is marked: persistent unless told.
     marking: DeliveryMode,
     /// What a connection declares before its first publish: nothing
     /// unless told.
@@ -132,6 +137,8 @@ pub struct AmqpTransport {
     /// password its login presents, read at each connection.
     presenting: Presenting,
     timeout: Option<Duration>,
+    /// Xmip's TLS to the server, where the Location asks for it.
+    guard: Option<ClientSettings>,
     /// The connections a send publishes on, each with its channel open and
     /// in confirm mode and what was declared on it: connected once per
     /// broker and kept.
@@ -159,10 +166,11 @@ impl AmqpTransport {
             routing_key: routing_key.into(),
             queue: queue.into(),
             technology: "amqp",
-            marking: DeliveryMode::Transient,
+            marking: DeliveryMode::Persistent,
             declaring: Declaring::Nothing,
             presenting: Presenting::default(),
             timeout: None,
+            guard: None,
             publishers: Pool::new(),
             consumers: Pool::new(),
         }
@@ -181,6 +189,7 @@ impl AmqpTransport {
     #[must_use]
     pub fn logging_in_as(mut self, settings: &Read) -> Self {
         self.presenting = Presenting::configured(settings);
+        self.guard = client_tls(settings);
         self
     }
 
@@ -192,10 +201,14 @@ impl AmqpTransport {
         self
     }
 
-    /// Mark each message a send publishes `marking`.
+    /// Each message marked as the Location's [`transport::PERSISTENT`] says.
     #[must_use]
-    pub const fn marking(mut self, marking: DeliveryMode) -> Self {
-        self.marking = marking;
+    pub fn marked_by(mut self, settings: &Read) -> Self {
+        self.marking = if transport::configured::persistent(settings) {
+            DeliveryMode::Persistent
+        } else {
+            DeliveryMode::Transient
+        };
         self
     }
 
@@ -242,42 +255,6 @@ impl AmqpTransport {
             .saturating_add(self.consumers.opened())
     }
 
-    /// Connect to the broker.
-    ///
-    /// # Errors
-    /// Where the Location's secret could not be presented, or the broker
-    /// could not be reached, refused the login, or did not speak AMQP
-    /// 0-9-1.
-    pub fn connect(&self) -> Result<Client> {
-        self.connect_to(&self.broker)
-    }
-
-    /// Connect to `broker`, the password the Location's secret holds read
-    /// now where it names one: each new connection reads it, a kept one
-    /// never again.
-    fn connect_to(&self, broker: &str) -> Result<Client> {
-        let credentials = self.presenting.presented(self.technology)?;
-        Client::connect(broker, &credentials, self.timeout)
-    }
-
-    /// Bind as the far end clients connect to, and report the address.
-    ///
-    /// # Errors
-    /// Where the address is taken, malformed, or not permitted.
-    pub fn bind(&self) -> Result<(TcpListener, String)> {
-        socket::bind_tcp(&self.broker)
-    }
-
-    /// Accept one client on an already-bound listener, expecting this
-    /// transport's login.
-    ///
-    /// # Errors
-    /// Where the connection could not be accepted, the handshake failed,
-    /// or the client was refused.
-    pub fn accept_one(&self, listener: &TcpListener) -> Result<Session> {
-        Session::accept(listener, self.presenting.expected(), self.timeout)
-    }
-
     /// Where a target names the broker, exchange and key itself —
     /// `amqp://host:5672/exchange/routing.key` — or is a routing key alone
     /// on this transport's broker and exchange, or empty and this
@@ -297,8 +274,8 @@ impl AmqpTransport {
         (named.authority(), exchange, key)
     }
 
-    /// Take what is delivered until the broker is quiet for the timeout or
-    /// closes, on the consumer the first receive declared and kept, each
+    /// Take one delivery that came, or the first that comes where none has,
+    /// on the consumer the first receive declared and kept, each
     /// delivery from where `origin` says it came: what the broker
     /// delivered between two receives waits in the socket. A quiet queue
     /// is an empty vector, not an error. Nothing is acknowledged here:
@@ -312,10 +289,11 @@ impl AmqpTransport {
         most: usize,
         origin: impl Fn(&Delivery) -> String,
     ) -> Result<Vec<Arrived>> {
-        let deliveries = self.consumers.exchange(
+        let deliveries = self.consumers.delivered(
             self.broker.as_str(),
             || self.connect()?.consuming(&self.queue),
-            |client| delivered(client, most.min(1), Client::next_delivery),
+            most.min(1),
+            Client::next_delivery,
         )?;
         Ok(deliveries
             .into_iter()
@@ -359,7 +337,9 @@ impl Transport for AmqpTransport {
     }
 
     fn waiting(&self) -> transport::Waiting {
-        transport::Waiting::Waits("the broker is drained until quiet for the timeout")
+        transport::Waiting::Waits(
+            "what has come is handed on at once; where nothing has, the first is waited for",
+        )
     }
 
     /// What [`AmqpTransport::received`] takes, each delivery's origin
@@ -375,8 +355,18 @@ impl Transport for AmqpTransport {
         })
     }
 
+    fn stop_waiting(&self) {
+        self.consumers.stop_waiting();
+    }
+
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered("a publish is one message the broker confirms whole")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole(
+            "a delivery is put together from its frames before it is handed over",
+        )
     }
 
     /// Publish on the connection kept for the broker, connected on the
@@ -394,13 +384,14 @@ impl Transport for AmqpTransport {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::net::TcpListener;
 
     use super::*;
     use method::Requeue;
     use transport::error::protocol_error;
     use transport::loopback::Loopback;
     use transport::payload::{edge_payloads, sized_payloads};
-    use xcore::settings::{Applies, given};
+    use xcore::settings::{Applies, Given, given};
 
     fn node() -> AmqpTransport {
         AmqpTransport::new("127.0.0.1:0", "orders", "order.placed", "orders.in")
@@ -476,6 +467,28 @@ mod tests {
         assert_eq!(second.queue(), "other/key.two");
         assert_matches!(session.next_publish().expect("closed"), None);
         sender.join().expect("thread").expect("sending");
+    }
+
+    #[test]
+    fn a_publish_is_persistent_unless_the_location_says_not() {
+        for (persistent, mode) in [
+            (true, DeliveryMode::Persistent),
+            (false, DeliveryMode::Transient),
+        ] {
+            let far_end = node();
+            let (listener, address) = far_end.bind().expect("binding");
+            let sender = std::thread::spawn(move || {
+                let mut settings = vec![given("routing_key", "orders"), given("timeout", "2s")];
+                if !persistent {
+                    settings.push(("persistent".to_string(), Given::Boolean(false)));
+                }
+                AmqpTransport::open(&address, Applies::Send, &settings)?.send("", b"order")
+            });
+            let mut session = far_end.accept_one(&listener).expect("accepting");
+            let publish = session.next_publish().expect("publish").expect("one");
+            assert_eq!(publish.properties.delivery_mode, mode);
+            sender.join().expect("thread").expect("sent");
+        }
     }
 
     #[test]
@@ -875,5 +888,27 @@ mod tests {
             let arrived = loopback.round(&payload).expect(name);
             assert!(arrived.bytes == payload, "{name} came back changed");
         }
+    }
+
+    /// The near end of a far end in TLS: `tls` read from its settings, and
+    /// the far end's own certificate trusted.
+    #[test]
+    fn a_connection_is_made_in_tls_where_the_location_asks() {
+        let far_end = node();
+        let (listener, address) = far_end.bind().expect("binding");
+        let (guarded, trust) = transport::connected::behind_tls(&address, 0).expect("in TLS");
+        let settings = [
+            given("exchange", "orders"),
+            ("tls".into(), Given::Boolean(true)),
+            given("timeout", "2s"),
+        ];
+        let mut near = AmqpTransport::open(&guarded, Applies::Send, &settings).expect("built");
+        assert!(near.guard.is_some(), "tls is read");
+        near.guard = Some(trust);
+        let sender = std::thread::spawn(move || near.send("order.placed", b"sealed"));
+        let mut session = far_end.accept_one(&listener).expect("accepting");
+        let sent = session.next_publish().expect("published").expect("one");
+        assert_eq!(sent.body, b"sealed");
+        sender.join().expect("thread").expect("sent");
     }
 }

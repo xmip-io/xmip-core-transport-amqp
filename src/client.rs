@@ -4,15 +4,14 @@
 //! (`confirm.rs`) and a publish returns once the broker took it. What it
 //! presents is `client/login.rs`.
 
+mod kept;
 mod login;
 
 use std::io::{BufReader, Write};
-use std::net::TcpStream;
 use std::time::Duration;
 
+use transport::connected::{self, ClientSettings, Reading, Writing};
 use transport::error::{Result, TransportError, classify, protocol_error};
-use transport::pool::{Pooled, alive};
-use transport::socket;
 
 pub use self::login::Credentials;
 use crate::confirm::{self, CONFIRM_SELECT_OK, Confirmed};
@@ -38,8 +37,8 @@ pub struct Delivery {
 /// One open connection with channel 1 open on it.
 #[derive(Debug)]
 pub struct Client {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    reader: BufReader<Reading>,
+    writer: Writing,
     frame_max: usize,
     closed: bool,
     /// In confirm mode, how many publishes the channel has numbered.
@@ -58,9 +57,22 @@ impl Client {
         credentials: &Credentials,
         timeout: Option<Duration>,
     ) -> Result<Self> {
+        Self::secured(broker, credentials, timeout, None)
+    }
+
+    /// [`Client::connect`], in TLS as `guard` says where there is one: the
+    /// login is said once the broker's certificate is checked.
+    ///
+    /// # Errors
+    /// As [`Client::connect`], and where TLS could not be agreed.
+    pub fn secured(
+        broker: &str,
+        credentials: &Credentials,
+        timeout: Option<Duration>,
+        guard: Option<&ClientSettings>,
+    ) -> Result<Self> {
         let login = &credentials.login;
-        let stream = socket::connect_tcp(broker, timeout)?;
-        let (reader, writer) = socket::split(stream)?;
+        let (reader, writer) = connected::connect(broker, timeout, guard)?;
         let mut client = Self {
             reader,
             writer,
@@ -221,7 +233,7 @@ impl Client {
 
     /// This client with `queue` declared durable and consumed: what a
     /// Receive Location keeps between receives, and drains with
-    /// [`Client::next_delivery`] and `transport::pool::delivered`.
+    /// [`Client::next_delivery`] and `transport::Pool::delivered`.
     ///
     /// # Errors
     /// Where the broker refused the queue or the consumer, or went away.
@@ -372,14 +384,5 @@ impl Client {
         self.writer
             .flush()
             .map_err(|e| classify("flushing a frame", &e))
-    }
-}
-
-impl Pooled for Client {
-    /// While the broker has closed neither the connection nor the channel.
-    /// Tune-ok asks for no heartbeat, so an idle connection is not closed
-    /// for silence.
-    fn usable(&mut self) -> bool {
-        !self.closed && alive(&self.writer)
     }
 }
