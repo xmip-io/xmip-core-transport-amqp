@@ -47,7 +47,7 @@ const TRANSIENT: u8 = 1;
 /// delivery-mode 2: the broker writes the message to disk.
 const PERSISTENT: u8 = 2;
 /// What a Stream is published as: bytes.
-const OCTETS: &str = "application/octet-stream";
+const OCTETS: &str = codec::mime::OCTET_STREAM;
 
 /// How a broker keeps a message: its delivery-mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

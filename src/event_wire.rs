@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn a_carried_event_is_its_properties_and_body_and_back() {
         let carried = Carried {
-            content_type: Some("application/json".to_string()),
+            content_type: Some(codec::mime::JSON.to_string()),
             headers: vec![("cloudEvents_id".to_string(), "a b%".to_string())],
             body: b"{}".to_vec(),
         };
