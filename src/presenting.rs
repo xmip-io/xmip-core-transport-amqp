@@ -118,12 +118,12 @@ impl Presenting {
     ///
     /// # Errors
     /// Where the secret is not set, is no password, or could not be read.
-    pub fn presented(&self, technology: &str, channel: transport::Channel) -> Result<Credentials> {
+    pub fn presented(&self, technology: &str, channel: &transport::Channel) -> Result<Credentials> {
         Ok(Credentials {
             login: transport::presenting::logged_in(
                 &self.credentials.login,
                 self.identity.as_ref(),
-                &channel,
+                channel,
                 technology,
             )?,
             virtual_host: self.credentials.virtual_host.clone(),

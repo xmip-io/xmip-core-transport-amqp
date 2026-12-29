@@ -24,7 +24,7 @@ impl AmqpTransport {
     /// never again.
     pub(super) fn connect_to(&self, broker: &str) -> Result<Client> {
         let channel = transport::presenting::channel_to(broker, self.guard.is_some());
-        let credentials = self.presenting.presented(self.technology, channel)?;
+        let credentials = self.presenting.presented(self.technology, &channel)?;
         Client::secured(broker, &credentials, self.timeout, self.guard.as_ref())
     }
 
