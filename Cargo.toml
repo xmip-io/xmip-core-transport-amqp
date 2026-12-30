@@ -58,7 +58,7 @@ configure = { workspace = true, features = ["test-support"] }
 # The policy the forwarding tests hand their hub, allowing their Party:
 # the authorize capability's party technology. Being in the process admits
 # nobody.
-authorize-party = { workspace = true }
+identity-party = { workspace = true, default-features = false, features = ["authorize"] }
 # The loopback payloads and the latency spread the tests drive, from the
 # capability's test support and never a production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
