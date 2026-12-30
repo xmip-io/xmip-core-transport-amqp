@@ -17,10 +17,10 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::net::{SocketAddr, TcpStream};
 
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
 
 use crate::confirm::{self, CONFIRM_SELECT};
 use crate::content::{self, DeliveryMode, Properties};
@@ -28,7 +28,7 @@ use crate::method::{
     self, BASIC_ACK, BASIC_CONSUME, BASIC_PUBLISH, BASIC_REJECT, CHANNEL_CLOSE, CHANNEL_CLOSE_OK,
     CHANNEL_OPEN, CONNECTION_CLOSE, CONNECTION_CLOSE_OK, Method, QUEUE_DECLARE, Requeue,
 };
-use crate::wire::{Frame, Kind, MAX_FRAME, read_frame};
+use crate::wire::{Frame, Kind, MAX_FRAME, read_frame, write_frames};
 
 mod opening;
 
@@ -321,11 +321,6 @@ impl Session {
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        self.writer
-            .write_all(bytes)
-            .map_err(|e| classify("writing a frame", &e))?;
-        self.writer
-            .flush()
-            .map_err(|e| classify("flushing a frame", &e))
+        write_frames(&mut self.writer, bytes)
     }
 }

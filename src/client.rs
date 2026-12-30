@@ -7,11 +7,11 @@
 mod kept;
 mod login;
 
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::time::Duration;
 
 use transport::connected::{self, ClientSettings, Reading, Writing};
-use transport::error::{Result, TransportError, classify, protocol_error};
+use transport::error::{Result, TransportError, protocol_error};
 
 pub use self::login::Credentials;
 use crate::confirm::{self, CONFIRM_SELECT_OK, Confirmed};
@@ -21,7 +21,9 @@ use crate::method::{
     CONNECTION_CLOSE, CONNECTION_CLOSE_OK, CONNECTION_OPEN_OK, CONNECTION_START, CONNECTION_TUNE,
     CONNECTION_TUNE_OK, Id, Method, QUEUE_DECLARE_OK, Requeue,
 };
-use crate::wire::{Frame, Kind, MAX_FRAME, PROTOCOL_HEADER, TUNED_FRAME_MAX, read_frame};
+use crate::wire::{
+    Frame, Kind, MAX_FRAME, PROTOCOL_HEADER, TUNED_FRAME_MAX, read_frame, write_frames,
+};
 
 /// One basic.deliver as the broker sent it: where it was published, the
 /// tag to acknowledge it by, its properties and the body.
@@ -378,11 +380,6 @@ impl Client {
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        self.writer
-            .write_all(bytes)
-            .map_err(|e| classify("writing a frame", &e))?;
-        self.writer
-            .flush()
-            .map_err(|e| classify("flushing a frame", &e))
+        write_frames(&mut self.writer, bytes)
     }
 }

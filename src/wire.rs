@@ -12,12 +12,12 @@
 //!
 //! Nothing here knows what a method means; that is `method.rs`.
 
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use net::ceiling;
-use transport::error::{Result, fitting, protocol_error};
+use transport::error::{Result, classify, fitting, protocol_error};
 
 /// The octet every frame ends with.
 const FRAME_END: u8 = 0xCE;
@@ -114,6 +114,17 @@ pub fn put_frame(out: &mut Vec<u8>, kind: Kind, channel: u16, payload: &[u8]) ->
         .bytes(payload)
         .byte(FRAME_END);
     Ok(())
+}
+
+/// Write `frames`, one or several as they go, and send them on their way.
+///
+/// # Errors
+/// A connection that broke.
+pub fn write_frames(writer: &mut impl Write, frames: &[u8]) -> Result<()> {
+    writer
+        .write_all(frames)
+        .map_err(|e| classify("writing a frame", &e))?;
+    writer.flush().map_err(|e| classify("flushing a frame", &e))
 }
 
 /// Read one frame, or `None` when the peer closed between frames.
