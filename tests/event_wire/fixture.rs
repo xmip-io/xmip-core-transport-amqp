@@ -19,7 +19,7 @@ use identity_party::authorize::PartyPolicy;
 use node::Stage;
 use xcluster::delivery::hub::{EventSubscription, Hub};
 use xcluster::delivery::subscriber::fixture;
-use xcore::{JourneyId, PartyId};
+use xcore::{PartyId, XmipJourneyId};
 use xmip_core_transport_amqp::event_wire::{EventWire, Exchange};
 use xmip_core_transport_amqp::{Credentials, Publish, Session};
 
@@ -68,7 +68,7 @@ pub(crate) fn published() -> Event {
             configure::fixture::test_cluster().node_scope(0)
         ),
     )
-    .in_journey(JourneyId::new(7))
+    .in_journey(XmipJourneyId::new(7))
     .on_artifact("billing")
     .about(PARTY)
     .saying("status", "503 Service Unavailable")
